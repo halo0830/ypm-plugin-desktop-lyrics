@@ -1,0 +1,6 @@
+# Local release artifacts (published as GitHub Release assets)
+dist/
+# Temporary verification and test data
+.tmp-*
+*.log
+*.exe~

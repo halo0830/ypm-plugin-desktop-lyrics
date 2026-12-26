@@ -1,0 +1,1575 @@
+// Command ypm-desktop-lyrics is the companion overlay for the YesPlayMusic
+// desktop-lyrics plugin. It reads newline-delimited JSON on stdin (protocol v1)
+// and draws two independent transparent, topmost windows: the lyrics window
+// (original and translation aligned to its two ends, or one centred) and the
+// optional spectrum window (its own place, width and color).
+package main
+
+import (
+	"bufio"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"ypm-plugin-desktop-lyrics/internal/lyrics"
+	"ypm-plugin-desktop-lyrics/internal/overlay"
+	"ypm-plugin-desktop-lyrics/internal/position"
+	"ypm-plugin-desktop-lyrics/internal/protocol"
+	"ypm-plugin-desktop-lyrics/internal/spectrum"
+	"ypm-plugin-desktop-lyrics/internal/timeline"
+	"ypm-plugin-desktop-lyrics/internal/wasapi"
+)
+
+const (
+	windowTitle   = "YPM Desktop Lyrics Overlay"
+	spectrumTitle = "YPM Desktop Spectrum Overlay"
+	fastTick      = 33 * time.Millisecond
+	fadeTick      = 16 * time.Millisecond
+	raiseEvery    = 800 * time.Millisecond
+	saveEvery     = 500 * time.Millisecond
+	gripW         = 14
+	gripH         = 10
+	heightBarW    = 36
+	heightBarH    = 4
+	contentPadX   = 10
+	contentPadY   = 8
+	// Default heights. Both windows can be resized; the spectrum window keeps
+	// 4 DIP top/bottom padding inside whatever height the user drags.
+	spectrumWindowH = 36
+	minSpectrumH    = 28
+	maxSpectrumH    = 600
+	maxLyricsH      = 400
+	spectrumPadX    = 4
+	spectrumPadY    = 4
+	spectrumBarH    = 28
+	spectrumGap     = 16
+	textGap         = 10
+	captureRetry    = 2 * time.Second
+	fadeInDuration  = 220 * time.Millisecond
+	fadeOutDuration = 140 * time.Millisecond
+	lineOutDuration = 120 * time.Millisecond
+	lineInDuration  = 200 * time.Millisecond
+)
+
+// pendingLyric is a lyric line waiting for the old line to finish fading out.
+type pendingLyric struct {
+	mainText, subText     string
+	mainTiming, subTiming []lyrics.RuneTiming
+}
+
+// overlayWindow is the per-window state shared by the lyrics window and the
+// separate spectrum window: place and width persistence, visibility, the
+// current side-resize drag and the temporary width badge.
+type overlayWindow struct {
+	role     string // "lyrics" or "spectrum"
+	title    string
+	win      *mygo.Window
+	store    *position.Store
+	width    int
+	height   int
+	saved    position.Saved
+	hasSaved bool
+	// hasCustomHeight means the user dragged this window's height; without it
+	// the lyrics window follows heightFor(fontSize).
+	hasCustomHeight bool
+
+	// visible is whether the native window is currently shown; wantVisible is
+	// the logical target (fading out keeps visible true until opacity reaches 0).
+	visible     bool
+	wantVisible bool
+	hwnd        uintptr
+	opacity     float64
+	fadeActive  bool
+	fadeFrom    float64
+	fadeTo      float64
+	fadeStart   time.Time
+	fadeDur     time.Duration
+	lineOut     bool
+	linePending *pendingLyric
+
+	resize     *resizeDrag
+	badgeOn    bool
+	badgeMode  string // "both", "width" or "height"
+	badgeTimer *time.Timer
+
+	elsReady bool
+	rootEl   ui.Element
+	canvasEl ui.Element
+
+	saveTimer *time.Timer
+}
+
+func (w *overlayWindow) clampWidth(n int) int { return w.store.ClampWidth(n) }
+
+type app struct {
+	dataDir string
+	lyr     *overlayWindow
+	spec    *overlayWindow
+	cfg     protocol.Config
+
+	hasState bool
+	state    protocol.State
+	anchor   timeline.Anchor
+	lyrics   lyrics.View
+	loading  bool
+
+	// What the custom painter draws. Only touched on the main thread.
+	mainText   string
+	subText    string
+	mainTiming []lyrics.RuneTiming
+	subTiming  []lyrics.RuneTiming
+	layoutSig  *ui.Signal[int]
+	locked     *ui.Signal[bool]
+
+	// Cached TextLayouts for the lyrics canvas.
+	cacheKey               string
+	cacheMain              *ui.TextLayout
+	cacheSub               *ui.TextLayout
+	cacheMainX, cacheMainY float32
+	cacheSubX, cacheSubY   float32
+
+	lastRaise  time.Time
+	lastRender time.Time
+
+	// Spectrum capture and the latest bars copied for painting.
+	capture          *wasapi.Capture
+	captureStarting  bool
+	captureErrLogged bool
+	nextCaptureTry   time.Time
+	bands            []float32
+	fadeScheduled    bool
+}
+
+// resizeDrag is one press-drag-release on a side grip. side is "left" or
+// "right"; dragging left keeps the right edge fixed and moves the left edge.
+type resizeDrag struct {
+	side                       string
+	startWidth, startX         int
+	startHeight, startY        int
+	startScreenX, startScreenY float64
+}
+
+func newApp(dataDir string) *app {
+	cfg := protocol.Config{Locked: true, Karaoke: true, Lang: "zh-CN"}.Normalize()
+	a := &app{
+		dataDir: dataDir,
+		lyr: &overlayWindow{
+			role:    "lyrics",
+			title:   windowTitle,
+			store:   position.NewStore(dataDir),
+			width:   position.DefaultWidth,
+			height:  heightFor(cfg),
+			opacity: 1,
+		},
+		spec: &overlayWindow{
+			role:    "spectrum",
+			title:   spectrumTitle,
+			store:   position.NewSpectrumStore(dataDir),
+			width:   position.DefaultSpectrumWidth,
+			height:  spectrumWindowH,
+			opacity: 1,
+		},
+		cfg:       cfg,
+		layoutSig: ui.NewSignal(0),
+		locked:    ui.NewSignal(true),
+		bands:     make([]float32, spectrum.Bands),
+	}
+	return a
+}
+
+// mainLineHeight is the height of the lyric row in DIP (the translation
+// shares its row and never adds height of its own).
+func mainLineHeight(cfg protocol.Config) float32 {
+	return float32(math.Round(float64(cfg.MainSize() * 1.25)))
+}
+
+// heightFor is the default lyrics window height: vertical padding plus the
+// main line. Once the user drags the height, the stored height is used instead.
+func heightFor(cfg protocol.Config) int {
+	return int(math.Round(float64(16 + mainLineHeight(cfg))))
+}
+
+func spectrumWindowHeight() int { return spectrumWindowH }
+
+// clampLyricsHeight keeps a dragged lyric height between the current line
+// height (so text is never clipped) and maxLyricsH.
+func clampLyricsHeight(h int, cfg protocol.Config) int {
+	minH, maxH := int(mainLineHeight(cfg)), maxLyricsH
+	if h < minH {
+		return minH
+	}
+	if h > maxH {
+		return maxH
+	}
+	return h
+}
+
+func clampSpectrumHeight(h int) int {
+	if h <= 0 {
+		return spectrumWindowH
+	}
+	if h < minSpectrumH {
+		return minSpectrumH
+	}
+	if h > maxSpectrumH {
+		return maxSpectrumH
+	}
+	return h
+}
+
+// resizedBottomHeight / resizedTopHeight apply a vertical drag: bottom grows
+// downward with the top fixed; top grows upward with the bottom fixed.
+func resizedBottomHeight(startHeight int, dy float64, clamp func(int) int) int {
+	return clamp(startHeight + int(math.Round(dy)))
+}
+
+func resizedTopHeight(startHeight int, dy float64, clamp func(int) int) int {
+	return clamp(startHeight - int(math.Round(dy)))
+}
+
+func rgba(hex string, alpha float32) s.Color {
+	hex = protocol.NormalizeColor(hex)
+	v, err := strconv.ParseUint(hex[1:], 16, 32)
+	if err != nil {
+		v = 0xFFFFFF
+	}
+	return s.RGBA(uint8(v>>16), uint8(v>>8), uint8(v), alpha)
+}
+
+func spectrumColor(hex string, alpha float32) s.Color {
+	hex = strings.TrimSpace(hex)
+	if len(hex) == 7 && hex[0] == '#' {
+		if v, err := strconv.ParseUint(hex[1:], 16, 32); err == nil {
+			return s.RGBA(uint8(v>>16), uint8(v>>8), uint8(v), alpha)
+		}
+	}
+	return s.RGBA(0x8F, 0xD3, 0xFF, alpha)
+}
+
+func displays() []position.Rect {
+	out := []position.Rect{}
+	for _, d := range mygo.Screen.Displays() {
+		out = append(out, position.Rect{X: d.Bounds.X, Y: d.Bounds.Y, W: d.Bounds.Width, H: d.Bounds.Height})
+	}
+	return out
+}
+
+func primaryWorkArea() position.Rect {
+	d := mygo.Screen.PrimaryDisplay()
+	return position.Rect{X: d.WorkArea.X, Y: d.WorkArea.Y, W: d.WorkArea.Width, H: d.WorkArea.Height}
+}
+
+func (a *app) initialPosition(w, h int) position.Point {
+	if a.lyr.hasSaved {
+		q, _ := position.Clamp(a.lyr.saved.Point, w, h, displays(), 24)
+		return q
+	}
+	p := position.Default(w, h, primaryWorkArea(), 96)
+	q, _ := position.Clamp(p, w, h, displays(), 24)
+	return q
+}
+
+// defaultSpectrumPosition puts the first spectrum window to the right of the
+// lyrics window, vertically centred on it, and pulls it inside that display.
+func defaultSpectrumPosition(lp position.Point, lyricsW, lyricsH, specW, specH int, ds []position.Rect) position.Point {
+	p := position.Point{X: lp.X + lyricsW + spectrumGap, Y: lp.Y + (lyricsH-specH)/2}
+	if len(ds) == 0 {
+		return p
+	}
+	// The display showing most of the lyrics window owns the default place.
+	d := ds[0]
+	bestArea := -1
+	for _, dd := range ds {
+		ox := min(lp.X+lyricsW, dd.Right()) - max(lp.X, dd.X)
+		oy := min(lp.Y+lyricsH, dd.Bottom()) - max(lp.Y, dd.Y)
+		area := max(ox, 0) * max(oy, 0)
+		if area > bestArea {
+			bestArea = area
+			d = dd
+		}
+	}
+	if p.X+specW > d.Right()-8 {
+		p.X = d.Right() - 8 - specW
+	}
+	if p.X < d.X+8 {
+		p.X = d.X + 8
+	}
+	loY, hiY := d.Y+8, d.Bottom()-8-specH
+	if hiY < loY {
+		hiY = loY
+	}
+	p.Y = min(max(p.Y, loY), hiY)
+	return p
+}
+
+func (a *app) initialSpecPosition(w, h int) position.Point {
+	ds := displays()
+	if a.spec.hasSaved {
+		q, _ := position.Clamp(a.spec.saved.Point, w, h, ds, 24)
+		return q
+	}
+	lp := a.initialPosition(a.lyr.width, a.lyr.height)
+	p := defaultSpectrumPosition(lp, a.lyr.width, a.lyr.height, w, h, ds)
+	q, _ := position.Clamp(p, w, h, ds, 24)
+	return q
+}
+
+func (a *app) saveWindow(w *overlayWindow) {
+	if w.win == nil {
+		return
+	}
+	x, y := w.win.Position()
+	if err := w.store.SaveSized(position.Point{X: x, Y: y}, w.width, w.height); err != nil {
+		log.Printf("save %s position: %v", w.role, err)
+	}
+}
+
+func (a *app) loadSaved() {
+	if saved, err := a.lyr.store.Load(); err == nil {
+		a.lyr.saved = saved
+		a.lyr.hasSaved = true
+		a.lyr.width = a.lyr.store.ClampWidth(saved.Width)
+		if saved.Height > 0 {
+			a.lyr.height = clampLyricsHeight(saved.Height, a.cfg)
+			a.lyr.hasCustomHeight = true
+		} else {
+			a.lyr.height = heightFor(a.cfg)
+		}
+	}
+	if saved, err := a.spec.store.Load(); err == nil {
+		a.spec.saved = saved
+		a.spec.hasSaved = true
+		a.spec.width = a.spec.store.ClampWidth(saved.Width)
+		a.spec.height = clampSpectrumHeight(saved.Height)
+	}
+}
+
+// ---- width geometry and width badges ----
+
+func resizedWidth(startWidth int, dx float64) int {
+	return position.ClampWidth(startWidth + int(math.Round(dx)))
+}
+
+func resizedLeft(startWidth int, dx float64) int {
+	return position.ClampWidth(startWidth - int(math.Round(dx)))
+}
+
+func resizedSpectrumWidth(startWidth int, dx float64) int {
+	return position.ClampSpectrumWidth(startWidth + int(math.Round(dx)))
+}
+
+func resizedSpectrumLeft(startWidth int, dx float64) int {
+	return position.ClampSpectrumWidth(startWidth - int(math.Round(dx)))
+}
+
+func (a *app) repaintWindow(w *overlayWindow) {
+	if !w.elsReady {
+		return
+	}
+	w.rootEl.Repaint()
+	w.canvasEl.Repaint()
+}
+
+const (
+	badgeBoth   = "both"
+	badgeWidth  = "width"
+	badgeHeight = "height"
+)
+
+func (a *app) showBadge(w *overlayWindow, on bool, mode string) {
+	if w.badgeTimer != nil {
+		w.badgeTimer.Stop()
+		w.badgeTimer = nil
+	}
+	w.badgeOn = on
+	if mode != "" {
+		w.badgeMode = mode
+	}
+	if w.elsReady {
+		w.rootEl.Repaint()
+	}
+}
+
+func (a *app) hideBadgeSoon(w *overlayWindow) {
+	if w.badgeTimer != nil {
+		w.badgeTimer.Stop()
+	}
+	w.badgeTimer = time.AfterFunc(900*time.Millisecond, func() {
+		if w.win != nil {
+			w.win.Update(func() {
+				if w.resize == nil {
+					a.showBadge(w, false, "")
+				}
+			})
+		}
+	})
+}
+
+func (a *app) onGripHover(w *overlayWindow, in bool) {
+	if a.cfg.Locked {
+		return
+	}
+	if in {
+		// While dragging, the resize handler owns the badge mode: a window that
+		// grows under the cursor can re-enter the grip and fire hover again.
+		if w.resize == nil {
+			a.showBadge(w, true, badgeBoth)
+		}
+	} else if w.resize == nil {
+		a.showBadge(w, false, "")
+	}
+}
+
+func (a *app) onGripMove(w *overlayWindow) {
+	if a.cfg.Locked || w.resize != nil {
+		return
+	}
+	a.showBadge(w, true, badgeBoth)
+	a.hideBadgeSoon(w)
+}
+
+func (a *app) onResizePointer(w *overlayWindow, side string, ev ui.PointerEvent) {
+	if w.win == nil || a.cfg.Locked {
+		return
+	}
+	x, y := w.win.Position()
+	screenX := float64(x) + float64(ev.Window.X)
+	screenY := float64(y) + float64(ev.Window.Y)
+	switch ev.Kind {
+	case ui.PointerPress:
+		if ev.Button != 0 {
+			return
+		}
+		w.resize = &resizeDrag{
+			side:         side,
+			startWidth:   w.width,
+			startX:       x,
+			startHeight:  w.height,
+			startY:       y,
+			startScreenX: screenX,
+			startScreenY: screenY,
+		}
+		mode := badgeWidth
+		if side == "top" || side == "bottom" {
+			mode = badgeHeight
+		}
+		a.showBadge(w, true, mode)
+	case ui.PointerMove:
+		if w.resize == nil {
+			return
+		}
+		d := w.resize
+		if side == "top" || side == "bottom" {
+			dy := screenY - d.startScreenY
+			var newH int
+			if w.role == "spectrum" {
+				if side == "top" {
+					newH = resizedTopHeight(d.startHeight, dy, clampSpectrumHeight)
+				} else {
+					newH = resizedBottomHeight(d.startHeight, dy, clampSpectrumHeight)
+				}
+			} else {
+				clamp := func(n int) int { return clampLyricsHeight(n, a.cfg) }
+				if side == "top" {
+					newH = resizedTopHeight(d.startHeight, dy, clamp)
+				} else {
+					newH = resizedBottomHeight(d.startHeight, dy, clamp)
+				}
+			}
+			newY := y
+			if side == "top" {
+				newY = d.startY + (d.startHeight - newH)
+			}
+			if newH != w.height || newY != y {
+				w.height = newH
+				w.hasCustomHeight = true
+				w.win.SetSize(w.width, newH)
+				if newY != y {
+					w.win.SetPosition(x, newY)
+				}
+				a.layoutSig.Set(a.layoutSig.Get() + 1)
+				a.repaintWindow(w)
+				a.showBadge(w, true, badgeHeight)
+			}
+			return
+		}
+		dx := screenX - d.startScreenX
+		var newW int
+		if w.role == "spectrum" {
+			if side == "left" {
+				newW = resizedSpectrumLeft(d.startWidth, dx)
+			} else {
+				newW = resizedSpectrumWidth(d.startWidth, dx)
+			}
+		} else {
+			if side == "left" {
+				newW = resizedLeft(d.startWidth, dx)
+			} else {
+				newW = resizedWidth(d.startWidth, dx)
+			}
+		}
+		newW = w.clampWidth(newW)
+		newX := x
+		if side == "left" {
+			newX = d.startX + (d.startWidth - newW)
+		}
+		if newW != w.width || newX != x {
+			w.width = newW
+			w.win.SetSize(newW, w.height)
+			if newX != x {
+				w.win.SetPosition(newX, y)
+			}
+			a.layoutSig.Set(a.layoutSig.Get() + 1)
+			a.repaintWindow(w)
+			a.showBadge(w, true, badgeWidth)
+		}
+	case ui.PointerRelease, ui.PointerCancel:
+		if w.resize == nil {
+			return
+		}
+		w.resize = nil
+		a.saveWindow(w)
+		a.hideBadgeSoon(w)
+	}
+}
+
+// ---- spectrum capture ----
+
+func (a *app) stopCapture() {
+	if a.capture != nil {
+		cap := a.capture
+		a.capture = nil
+		cap.Stop()
+	}
+	for i := range a.bands {
+		a.bands[i] = 0
+	}
+}
+
+// updateCapture starts or stops loopback capture according to the settings
+// and playback; it runs on the main thread.
+func (a *app) updateCapture() {
+	desired := a.captureDesired()
+	if !desired {
+		if a.capture != nil {
+			a.stopCapture()
+			a.repaintWindow(a.spec)
+		}
+		return
+	}
+	if a.capture != nil {
+		a.bands = a.capture.Bands()
+		return
+	}
+	if a.captureStarting || time.Now().Before(a.nextCaptureTry) {
+		return
+	}
+	a.captureStarting = true
+	go func() {
+		cap, err := wasapi.Start()
+		if a.lyr.win == nil {
+			return
+		}
+		a.lyr.win.Update(func() {
+			a.captureStarting = false
+			if err != nil {
+				if !a.captureErrLogged {
+					log.Printf("spectrum: loopback capture unavailable: %v", err)
+					a.captureErrLogged = true
+				}
+				a.nextCaptureTry = time.Now().Add(captureRetry)
+				a.repaintWindow(a.spec)
+				return
+			}
+			if !a.captureDesired() {
+				cap.Stop()
+				return
+			}
+			a.capture = cap
+			go func() {
+				<-cap.Done()
+				if a.lyr.win == nil {
+					return
+				}
+				a.lyr.win.Update(func() {
+					if a.capture != cap {
+						return
+					}
+					a.capture = nil
+					for i := range a.bands {
+						a.bands[i] = 0
+					}
+					if err := cap.Err(); err != nil && !a.captureErrLogged {
+						log.Printf("spectrum: capture stopped: %v", err)
+						a.captureErrLogged = true
+					}
+					a.nextCaptureTry = time.Now().Add(captureRetry)
+					a.repaintWindow(a.spec)
+				})
+			}()
+		})
+	}()
+}
+
+func (a *app) captureDesired() bool {
+	return a.cfg.Spectrum && a.spec.wantVisible && a.hasState && a.state.Track != nil && a.anchor.Playing
+}
+
+// ---- painting ----
+
+// fitTextWidths gives the widths to shape the original and translation with
+// when both are shown. It keeps their natural widths when they fit with gap;
+// otherwise it shares width-gap in proportion to their natural widths, each
+// side at least 30 percent, and reports fits=false so both get an ellipsis.
+func fitTextWidths(width, natMain, natSub, gap float32) (mainW, subW float32, fits bool) {
+	if natMain+gap+natSub <= width {
+		return natMain, natSub, true
+	}
+	avail := max(width-gap, 0)
+	total := natMain + natSub
+	if total <= 0 {
+		return avail / 2, avail / 2, false
+	}
+	mainW = avail * natMain / total
+	minW := avail * 0.3
+	if mainW < minW {
+		mainW = minW
+	}
+	if avail-mainW < minW {
+		mainW = avail - minW
+	}
+	return mainW, avail - mainW, false
+}
+
+// textXPositions places the two texts inside width: with both shown the
+// original hugs the left edge and the translation the right edge; with only
+// one shown it is centred. Widths are the shaped widths.
+func textXPositions(width, mainW, subW float32) (mainX, subX float32) {
+	switch {
+	case mainW > 0 && subW > 0:
+		return 0, width - subW
+	case mainW > 0:
+		return (width - mainW) / 2, 0
+	default:
+		return 0, (width - subW) / 2
+	}
+}
+
+func (a *app) ensureTextLayouts(width float32) {
+	m := a.cfg.MainSize()
+	key := fmt.Sprintf("%s\x00%s\x00%.2f\x00%.2f", a.mainText, a.subText, m, width)
+	if key == a.cacheKey && a.cacheMain != nil {
+		return
+	}
+	a.cacheKey = key
+	attrsMain := s.Of(s.FontSize(m), s.FontWeight(s.Bold), s.MaxLines(1), s.FixedLineHeight(m*1.25))
+	sub := a.cfg.TranslationSize()
+	attrsSub := s.Of(s.FontSize(sub), s.FontWeight(s.Medium), s.MaxLines(1), s.FixedLineHeight(sub*1.25))
+	a.cacheMain, a.cacheSub = nil, nil
+	if width < 1 {
+		return
+	}
+	gap := float32(textGap)
+	switch {
+	case a.mainText == "":
+		l := ui.ShapeText(a.subText, attrsSub, width)
+		a.cacheSub = l
+		a.cacheSubX = (width - l.Width) / 2
+	case a.subText == "":
+		l := ui.ShapeText(a.mainText, attrsMain, width)
+		a.cacheMain = l
+		a.cacheMainX, _ = textXPositions(width, l.Width, 0)
+	default:
+		// Both are shown: original is left-aligned, translation right-aligned.
+		natM := ui.ShapeText(a.mainText, attrsMain, 0)
+		natS := ui.ShapeText(a.subText, attrsSub, 0)
+		mw, sw, fits := fitTextWidths(width, natM.Width, natS.Width, gap)
+		if fits {
+			a.cacheMain, a.cacheSub = natM, natS
+		} else {
+			a.cacheMain = ui.ShapeText(a.mainText, attrsMain, mw)
+			a.cacheSub = ui.ShapeText(a.subText, attrsSub, sw)
+		}
+		a.cacheMainX, a.cacheSubX = textXPositions(width, a.cacheMain.Width, a.cacheSub.Width)
+	}
+	mainH := mainLineHeight(a.cfg)
+	if a.cacheMain != nil {
+		a.cacheMainY = (mainH - a.cacheMain.Height) / 2
+	}
+	if a.cacheSub != nil {
+		a.cacheSubY = (mainH - a.cacheSub.Height) / 2
+	}
+}
+
+func (a *app) drawText(p *ui.Painter, r ui.Rect) {
+	// The canvas spans the whole window; apply the horizontal padding and the
+	// unlocked grip inset here, so the two text edges are exact regardless of
+	// how the layout engine positions a padded row.
+	left := float32(contentPadX)
+	if !a.cfg.Locked {
+		left += gripW
+	}
+	contentW := max(r.W-2*left, 0)
+	top := (r.H - mainLineHeight(a.cfg)) / 2
+	a.ensureTextLayouts(contentW)
+	ox, oy := r.X+left, r.Y+top
+	textColor := rgba(a.cfg.Color, 1)
+	shadowA := s.RGBA(0, 0, 0, 0.50)
+	shadowB := s.RGBA(0, 0, 0, 0.35)
+	drawShadows := func(l *ui.TextLayout, x, y float32) {
+		if l == nil {
+			return
+		}
+		p.TextColored(l, x, y+1, shadowA, nil)
+		p.TextColored(l, x, y+2, shadowB, nil)
+	}
+	drawShadows(a.cacheMain, ox+a.cacheMainX, oy+a.cacheMainY)
+	drawShadows(a.cacheSub, ox+a.cacheSubX, oy+a.cacheSubY)
+	pos := a.anchor.PositionAt(time.Now().UnixMilli())
+	if a.cacheMain != nil {
+		p.TextColored(a.cacheMain, ox+a.cacheMainX, oy+a.cacheMainY, textColor, a.karaokeColorAt(a.mainTiming, pos))
+	}
+	if a.cacheSub != nil {
+		p.TextColored(a.cacheSub, ox+a.cacheSubX, oy+a.cacheSubY, textColor, a.karaokeColorAt(a.subTiming, pos))
+	}
+}
+
+// karaokeColorAt gives the per-rune colour function for one timed line: runes
+// not sung yet are dim, sung runes use the full font colour, and the rune at
+// the play position blends between the two. nil means draw the line plainly.
+func (a *app) karaokeColorAt(timings []lyrics.RuneTiming, pos int64) func(int) (s.Color, bool) {
+	if !a.cfg.Karaoke || len(timings) == 0 {
+		return nil
+	}
+	textColor := rgba(a.cfg.Color, 1)
+	base := rgba(a.cfg.Color, 0.40)
+	return func(i int) (s.Color, bool) {
+		if i < 0 || i >= len(timings) {
+			return base, true
+		}
+		t := timings[i]
+		if t.Start == 0 && t.End == 0 {
+			return textColor, true
+		}
+		if pos >= t.End {
+			return textColor, true
+		}
+		if pos <= t.Start {
+			return base, true
+		}
+		f := float32(pos-t.Start) / float32(t.End-t.Start)
+		return rgba(a.cfg.Color, 0.40+0.60*f), true
+	}
+}
+
+func (a *app) drawSpectrum(p *ui.Painter, r ui.Rect) {
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	padX := float32(spectrumPadX)
+	if !a.cfg.Locked {
+		padX += gripW
+	}
+	padY := float32(spectrumPadY)
+	r = ui.Rect{X: r.X + padX, Y: r.Y + padY, W: r.W - 2*padX, H: r.H - 2*padY}
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	col := spectrumColor(a.cfg.SpectrumColor, 0.85)
+	gap := float32(2)
+	if r.W < 180 {
+		gap = 1
+	}
+	n := spectrum.Bands
+	barW := (r.W - gap*float32(n-1)) / float32(n)
+	if barW <= 0 {
+		return
+	}
+	maxH := r.H
+	for i := 0; i < n; i++ {
+		v := float32(0)
+		if i < len(a.bands) {
+			v = a.bands[i]
+		}
+		if v < 0 {
+			v = 0
+		}
+		if v > 1 {
+			v = 1
+		}
+		h := 2 + v*(maxH-2)
+		x := r.X + float32(i)*(barW+gap)
+		y := r.Y + maxH - h
+		p.Fill(ui.Rect{X: x, Y: y, W: barW, H: h}, col, barW/2)
+	}
+}
+
+func (a *app) drawWindowBadge(w *overlayWindow, p *ui.Painter, r ui.Rect) {
+	if !w.badgeOn || r.W <= 0 {
+		return
+	}
+	zh := strings.HasPrefix(strings.ToLower(a.cfg.Lang), "zh")
+	maxTextW := max(r.W-20, 20)
+	shape := func(text string) *ui.TextLayout {
+		size := float32(12)
+		l := ui.ShapeText(text, s.Of(s.FontSize(size), s.FontWeight(s.Medium)), 0)
+		for l.Width > maxTextW && size > 9 {
+			size--
+			l = ui.ShapeText(text, s.Of(s.FontSize(size), s.FontWeight(s.Medium)), 0)
+		}
+		return l
+	}
+	var l *ui.TextLayout
+	switch w.badgeMode {
+	case badgeWidth:
+		if zh {
+			l = shape(fmt.Sprintf("宽度 %d DIP", w.width))
+		} else {
+			l = shape(fmt.Sprintf("Width %d DIP", w.width))
+		}
+	case badgeHeight:
+		if zh {
+			l = shape(fmt.Sprintf("高度 %d DIP", w.height))
+		} else {
+			l = shape(fmt.Sprintf("Height %d DIP", w.height))
+		}
+	default:
+		if zh {
+			l = shape(fmt.Sprintf("宽 %d × 高 %d DIP", w.width, w.height))
+		} else {
+			l = shape(fmt.Sprintf("W %d × H %d DIP", w.width, w.height))
+		}
+		if l.Width+20 > r.W-4 {
+			// Too wide for a narrow window: compact numeric form.
+			l = shape(fmt.Sprintf("%d × %d DIP", w.width, w.height))
+		}
+	}
+	bw := l.Width + 20
+	bh := float32(24)
+	x := (r.W - bw) / 2
+	y := float32(3)
+	p.Fill(ui.Rect{X: x, Y: y, W: bw, H: bh}, s.RGBA(20, 20, 24, 0.86), 8)
+	p.Text(l, x+10, y+(bh-l.Height)/2, s.RGBA(255, 255, 255, 0.96))
+}
+
+// gripStyle is an edge grip overlaid on either side of a window. Absolute
+// positioning keeps the grips out of the row's flow, so the canvas keeps the
+// full remaining width and the text/spectrum cannot slide under a grip.
+func (a *app) gripStyle(side string) s.Attr {
+	attrs := []s.Attr{s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Width(gripW), s.Cursor(s.CursorResizeEW), s.Align(s.Center), s.Justify(s.Center)}
+	if side == "left" {
+		attrs = append(attrs, s.Left(0))
+	} else {
+		attrs = append(attrs, s.Right(0))
+	}
+	return s.Of(attrs...)
+}
+
+// hGripStyle is a top or bottom edge grip. It leaves the corner gripW to the
+// left/right grips so every corner resizes width rather than height.
+func (a *app) hGripStyle(side string) s.Attr {
+	attrs := []s.Attr{s.Position(s.Absolute), s.Left(gripW), s.Right(gripW), s.Height(gripH), s.Cursor(s.CursorResizeNS), s.Align(s.Center), s.Justify(s.Center)}
+	if side == "top" {
+		attrs = append(attrs, s.Top(0))
+	} else {
+		attrs = append(attrs, s.Bottom(0))
+	}
+	return s.Of(attrs...)
+}
+
+func gripBarHeight(w *overlayWindow) float32 {
+	h := float32(w.height - 16)
+	if h > 36 {
+		h = 36
+	}
+	if h < 12 {
+		h = 12
+	}
+	return h
+}
+
+func (a *app) gripBar(w *overlayWindow) s.Attr {
+	return s.Of(s.Width(4), s.Height(gripBarHeight(w)), s.Radius(2), s.Background(rgba(a.cfg.Color, 0.35)))
+}
+
+func (a *app) spectrumGripBar(w *overlayWindow) s.Attr {
+	return s.Of(s.Width(4), s.Height(gripBarHeight(w)), s.Radius(2), s.Background(spectrumColor(a.cfg.SpectrumColor, 0.35)))
+}
+
+func (a *app) heightGripBar(w *overlayWindow) s.Attr {
+	col := rgba(a.cfg.Color, 0.35)
+	if w.role == "spectrum" {
+		col = spectrumColor(a.cfg.SpectrumColor, 0.35)
+	}
+	return s.Of(s.Width(heightBarW), s.Height(heightBarH), s.Radius(2), s.Background(col))
+}
+
+func (a *app) lyricsView() {
+	c := ui.Current()
+	c.Root().Style(s.Background(s.Transparent))
+	w := a.lyr
+	root := ui.Row().DragWindow().OnWindowDoubleClick(func() {}).Style(s.Dynamic(func() s.Attr {
+		attrs := []s.Attr{s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Start)}
+		if a.locked.Get() {
+			attrs = append(attrs, s.Background(s.Transparent))
+		} else {
+			attrs = append(attrs, s.Background(s.RGBA(0, 0, 0, 0.004)))
+		}
+		return s.Of(attrs...)
+	})).DrawOver(func(p *ui.Painter, r ui.Rect) { a.drawWindowBadge(w, p, r) })
+	w.rootEl = root
+	root.Children(func() {
+		canvas := ui.Box().Style(s.Dynamic(func() s.Attr {
+			a.layoutSig.Get()
+			return s.Of(s.Width(s.Fill), s.Height(s.Fill))
+		})).Draw(a.drawText)
+		w.canvasEl = canvas
+		ui.Show(func() bool { return !a.locked.Get() }, func() {
+			ui.Box().Style(a.gripStyle("left")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "left", ev) }).Children(func() {
+				ui.Box().Style(a.gripBar(w))
+			})
+			ui.Box().Style(a.gripStyle("right")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "right", ev) }).Children(func() {
+				ui.Box().Style(a.gripBar(w))
+			})
+			ui.Box().Style(a.hGripStyle("top")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "top", ev) }).Children(func() {
+				ui.Box().Style(a.heightGripBar(w))
+			})
+			ui.Box().Style(a.hGripStyle("bottom")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "bottom", ev) }).Children(func() {
+				ui.Box().Style(a.heightGripBar(w))
+			})
+		})
+	})
+	w.elsReady = true
+}
+
+func (a *app) spectrumView() {
+	c := ui.Current()
+	c.Root().Style(s.Background(s.Transparent))
+	w := a.spec
+	root := ui.Row().DragWindow().OnWindowDoubleClick(func() {}).Style(s.Dynamic(func() s.Attr {
+		attrs := []s.Attr{s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Start)}
+		if a.locked.Get() {
+			attrs = append(attrs, s.Background(s.Transparent))
+		} else {
+			attrs = append(attrs, s.Background(s.RGBA(0, 0, 0, 0.004)))
+		}
+		return s.Of(attrs...)
+	})).DrawOver(func(p *ui.Painter, r ui.Rect) { a.drawWindowBadge(w, p, r) })
+	w.rootEl = root
+	root.Children(func() {
+		canvas := ui.Box().Style(s.Dynamic(func() s.Attr {
+			a.layoutSig.Get()
+			return s.Of(s.Width(s.Fill), s.Height(s.Fill))
+		})).Draw(a.drawSpectrum)
+		w.canvasEl = canvas
+		ui.Show(func() bool { return !a.locked.Get() }, func() {
+			ui.Box().Style(a.gripStyle("left")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "left", ev) }).Children(func() {
+				ui.Box().Style(a.spectrumGripBar(w))
+			})
+			ui.Box().Style(a.gripStyle("right")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "right", ev) }).Children(func() {
+				ui.Box().Style(a.spectrumGripBar(w))
+			})
+			ui.Box().Style(a.hGripStyle("top")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "top", ev) }).Children(func() {
+				ui.Box().Style(a.heightGripBar(w))
+			})
+			ui.Box().Style(a.hGripStyle("bottom")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "bottom", ev) }).Children(func() {
+				ui.Box().Style(a.heightGripBar(w))
+			})
+		})
+	})
+	w.elsReady = true
+}
+
+// ---- text selection ----
+
+func (a *app) placeholder(kind string) string {
+	zh := strings.HasPrefix(strings.ToLower(a.cfg.Lang), "zh")
+	switch kind {
+	case "loading":
+		if zh {
+			return "歌词加载中…"
+		}
+		return "Loading lyrics…"
+	case "untimed":
+		if zh {
+			return "歌词未同步"
+		}
+		return "Lyrics not synced"
+	default:
+		if zh {
+			return "暂无歌词"
+		}
+		return "No lyrics"
+	}
+}
+
+// ---- visibility, fading and lyric line transitions ----
+
+func (a *app) applyOpacity(w *overlayWindow, v float64) {
+	if v < 0 {
+		v = 0
+	}
+	if v > 1 {
+		v = 1
+	}
+	w.opacity = v
+	if w.win != nil {
+		w.win.SetOpacity(v)
+	}
+}
+
+func (a *app) hideActual(w *overlayWindow) {
+	if w.win == nil || !w.visible {
+		return
+	}
+	w.fadeActive = false
+	w.linePending = nil
+	w.lineOut = false
+	w.opacity = 1
+	w.win.SetOpacity(1)
+	w.win.Hide()
+	w.visible = false
+	w.hwnd = 0
+}
+
+// fadeEase is ease-out for fading in (quick start, gentle settle) and ease-in
+// for fading out (gentle start, quick finish).
+func fadeEase(from, to, t float64) float64 {
+	if t <= 0 {
+		return from
+	}
+	if t >= 1 {
+		return to
+	}
+	if to >= from {
+		p := 1 - (1-t)*(1-t)*(1-t)
+		return from + (to-from)*p
+	}
+	return from + (to-from)*(t*t)
+}
+
+func (a *app) startFadeTimer() {
+	if a.fadeScheduled {
+		return
+	}
+	a.fadeScheduled = true
+	time.AfterFunc(fadeTick, func() {
+		if a.lyr.win == nil {
+			return
+		}
+		a.lyr.win.Update(func() {
+			a.fadeScheduled = false
+			a.stepFades()
+		})
+	})
+}
+
+// fadeTo starts moving a window's opacity toward target. Repeating the same
+// target does not restart the transition; a new target continues from the
+// current opacity. Reaching 0 either applies a pending lyric line and fades
+// back in, or (when the window is no longer wanted) hides it.
+func (a *app) fadeTo(w *overlayWindow, target float64, dur time.Duration) {
+	if w.win == nil {
+		return
+	}
+	if !a.cfg.Fade || dur <= 0 {
+		w.fadeActive, w.fadeTo = false, target
+		a.applyOpacity(w, target)
+		if target <= 0 {
+			if w.role == "lyrics" && w.lineOut && w.linePending != nil && w.wantVisible {
+				p := w.linePending
+				w.lineOut, w.linePending = false, nil
+				a.applyPendingLyric(p)
+				a.fadeTo(w, 1, lineInDuration)
+			} else if !w.wantVisible && w.visible {
+				a.hideActual(w)
+			}
+		}
+		return
+	}
+	if w.fadeActive && w.fadeTo == target {
+		return
+	}
+	if target >= 1 && w.opacity >= 0.999 && !w.fadeActive {
+		a.applyOpacity(w, 1)
+		return
+	}
+	if target <= 0 && w.opacity <= 0.001 {
+		w.fadeActive, w.fadeTo = false, 0
+		a.applyOpacity(w, 0)
+		if w.role == "lyrics" && w.lineOut && w.linePending != nil && w.wantVisible {
+			p := w.linePending
+			w.lineOut, w.linePending = false, nil
+			a.applyPendingLyric(p)
+			a.fadeTo(w, 1, lineInDuration)
+		} else if !w.wantVisible {
+			a.hideActual(w)
+		}
+		return
+	}
+	w.fadeFrom = w.opacity
+	w.fadeTo = target
+	w.fadeStart = time.Now()
+	w.fadeDur = dur
+	w.fadeActive = true
+	a.startFadeTimer()
+}
+
+func (a *app) stepFades() {
+	now := time.Now()
+	for _, w := range []*overlayWindow{a.lyr, a.spec} {
+		if !w.fadeActive {
+			continue
+		}
+		t := float64(now.Sub(w.fadeStart)) / float64(w.fadeDur)
+		if t >= 1 {
+			w.fadeActive = false
+			a.applyOpacity(w, w.fadeTo)
+			a.onFadeDone(w)
+			continue
+		}
+		a.applyOpacity(w, fadeEase(w.fadeFrom, w.fadeTo, t))
+	}
+	if a.lyr.fadeActive || a.spec.fadeActive {
+		a.startFadeTimer()
+	}
+}
+
+func (a *app) onFadeDone(w *overlayWindow) {
+	if w.fadeTo > 0 {
+		return
+	}
+	if w.role == "lyrics" && w.lineOut && w.linePending != nil && w.wantVisible {
+		p := w.linePending
+		w.lineOut, w.linePending = false, nil
+		a.applyPendingLyric(p)
+		a.fadeTo(w, 1, lineInDuration)
+		return
+	}
+	if !w.wantVisible {
+		a.hideActual(w)
+		return
+	}
+	a.fadeTo(w, 1, fadeInDuration)
+}
+
+// setWindowVisible drives one window's logical visibility. Showing fades in
+// from transparent; hiding fades out and only then calls Hide. Calling it
+// again with the same target changes nothing.
+func (a *app) setWindowVisible(w *overlayWindow, want bool) {
+	if w.win == nil || w.wantVisible == want {
+		return
+	}
+	w.wantVisible = want
+	if want {
+		w.linePending, w.lineOut = nil, false
+		if !w.visible {
+			w.win.ShowInactive()
+			w.visible = true
+			w.hwnd = 0
+			a.applyOpacity(w, 0)
+		}
+		a.fadeTo(w, 1, fadeInDuration)
+		return
+	}
+	w.linePending, w.lineOut = nil, false
+	if !w.visible {
+		return
+	}
+	a.fadeTo(w, 0, fadeOutDuration)
+}
+
+func (a *app) setDisplayed(p *pendingLyric) {
+	a.mainText, a.subText = p.mainText, p.subText
+	a.mainTiming, a.subTiming = p.mainTiming, p.subTiming
+	a.repaintWindow(a.lyr)
+}
+
+// render updates what the painters draw from the current position, state and
+// settings. It runs on the main thread. When fade is on, a changed lyric line
+// first fades the old line out; applying the pending line and fading the new
+// one in happens when that fade-out finishes.
+func (a *app) render() {
+	if a.lyr.win == nil {
+		return
+	}
+	if !a.hasState || a.state.Track == nil {
+		a.setWindowVisible(a.lyr, false)
+		a.setWindowVisible(a.spec, false)
+		a.stopCapture()
+		return
+	}
+	a.setWindowVisible(a.lyr, true)
+	a.setWindowVisible(a.spec, a.cfg.Spectrum)
+
+	cand := pendingLyric{}
+	tr := a.cfg.Translation
+	switch {
+	case a.loading && len(a.lyrics.Lines) == 0 && !a.lyrics.Untimed:
+		cand.mainText = a.placeholder("loading")
+	case a.lyrics.Untimed:
+		cand.mainText = a.placeholder("untimed")
+	case len(a.lyrics.Lines) == 0:
+		cand.mainText = a.placeholder("none")
+	default:
+		pos := a.anchor.PositionAt(time.Now().UnixMilli())
+		line, ok := a.lyrics.LineAt(pos)
+		if !ok {
+			cand.mainText = a.placeholder("none")
+			break
+		}
+		switch tr {
+		case "original":
+			cand.mainText = line.Text
+			if a.cfg.Karaoke {
+				cand.mainTiming = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+			}
+		case "translation":
+			if line.Translation != "" {
+				cand.mainText = line.Translation
+				if a.cfg.Karaoke {
+					cand.mainTiming = translationTimings(line.Translation, line.Words, line.Start, line.End)
+				}
+			} else {
+				cand.mainText = line.Text
+				if a.cfg.Karaoke {
+					cand.mainTiming = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+				}
+			}
+		default:
+			cand.mainText = line.Text
+			if strings.TrimSpace(line.Translation) != "" {
+				cand.subText = line.Translation
+			}
+			if a.cfg.Karaoke {
+				cand.mainTiming = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+				if cand.subText != "" {
+					cand.subTiming = translationTimings(cand.subText, line.Words, line.Start, line.End)
+				}
+			}
+		}
+	}
+
+	w := a.lyr
+	changed := cand.mainText != a.mainText || cand.subText != a.subText
+	switch {
+	case !a.cfg.Fade:
+		w.linePending, w.lineOut = nil, false
+		a.setDisplayed(&cand)
+	case w.lineOut:
+		// Still fading the old line out: remember the newest line instead.
+		w.linePending = &cand
+	case changed:
+		if w.opacity <= 0.001 && !w.fadeActive {
+			a.setDisplayed(&cand)
+			a.fadeTo(w, 1, lineInDuration)
+		} else if w.fadeActive && w.fadeTo >= 1 && w.opacity < 0.999 {
+			// The window (or the previous new line) is still fading in:
+			// swapping the text now is less jarring than another fade-out.
+			a.setDisplayed(&cand)
+		} else {
+			w.linePending = &cand
+			w.lineOut = true
+			a.fadeTo(w, 0, lineOutDuration)
+		}
+	default:
+		if w.linePending != nil {
+			w.linePending, w.lineOut = nil, false
+			if w.wantVisible {
+				a.fadeTo(w, 1, lineInDuration)
+			}
+		}
+		// Same text, but karaoke toggled: keep the timings current.
+		a.mainTiming, a.subTiming = cand.mainTiming, cand.subTiming
+	}
+
+	a.repaintWindow(a.lyr)
+	if a.cfg.Spectrum {
+		a.repaintWindow(a.spec)
+	}
+	a.lastRender = time.Now()
+	a.updateCapture()
+}
+func (a *app) applyPendingLyric(p *pendingLyric) {
+	if p == nil {
+		return
+	}
+	a.setDisplayed(p)
+}
+
+// finishFadesNow makes every in-flight transition instant; used when the
+// user turns the fade setting off.
+func (a *app) finishFadesNow() {
+	for _, w := range []*overlayWindow{a.lyr, a.spec} {
+		w.fadeActive = false
+		if w.wantVisible {
+			if w.role == "lyrics" && w.lineOut && w.linePending != nil {
+				a.setDisplayed(w.linePending)
+			}
+			w.lineOut, w.linePending = false, nil
+			w.fadeTo = 1
+			a.applyOpacity(w, 1)
+		} else if w.visible {
+			a.hideActual(w)
+		}
+	}
+}
+
+// karaokeSpan is the time span a translation is swept over. When the source
+// gives timed words (which time the original), the translation uses the same
+// first-word start and last-word end, so both lines finish together; without
+// words it uses the line's own start and end.
+func karaokeSpan(words []protocol.Word, start, end int64) (int64, int64) {
+	if len(words) > 0 {
+		ws, we := words[0].Start, words[len(words)-1].End
+		if we > ws {
+			return ws, we
+		}
+	}
+	return start, end
+}
+
+// translationTimings estimates a per-rune sweep for a translation, which has
+// no word timings of its own. It is uniform across the same span as the
+// original's timed words (or the line when there are none).
+func translationTimings(text string, words []protocol.Word, start, end int64) []lyrics.RuneTiming {
+	ws, we := karaokeSpan(words, start, end)
+	return lyrics.KaraokeTimings(text, nil, ws, we)
+}
+
+func (a *app) apply(m protocol.Message) {
+	switch m.Kind {
+	case "config":
+		old := a.cfg
+		a.cfg = m.Config
+		a.locked.Set(a.cfg.Locked)
+		if !a.lyr.hasCustomHeight {
+			a.lyr.height = heightFor(a.cfg)
+		} else {
+			a.lyr.height = clampLyricsHeight(a.lyr.height, a.cfg)
+		}
+		a.spec.height = clampSpectrumHeight(a.spec.height)
+		for _, w := range []*overlayWindow{a.lyr, a.spec} {
+			if a.cfg.Locked && w.resize != nil {
+				w.resize = nil
+				a.saveWindow(w)
+			}
+			if a.cfg.Locked {
+				a.showBadge(w, false, "")
+			}
+			if old.Locked && !a.cfg.Locked {
+				// Show each window's current width and height as its grips appear.
+				a.showBadge(w, true, badgeBoth)
+				a.hideBadgeSoon(w)
+			}
+			if w.win != nil {
+				w.win.SetIgnoreMouseEvents(a.cfg.Locked)
+				w.win.SetSize(w.width, w.height)
+			}
+		}
+		if !a.cfg.Fade {
+			a.finishFadesNow()
+		}
+		if !a.cfg.Spectrum {
+			a.stopCapture()
+		}
+		a.layoutSig.Set(a.layoutSig.Get() + 1)
+		a.render()
+	case "state":
+		a.hasState = true
+		a.state = m.State
+		at := m.State.At
+		if at <= 0 {
+			at = time.Now().UnixMilli()
+		}
+		a.anchor = timeline.Anchor{Position: m.State.Position, At: at, Playing: m.State.Playing, Duration: m.State.Duration}
+		a.render()
+	case "lyrics":
+		a.loading = m.Lyrics.Loading
+		a.lyrics = lyrics.FromProtocol(m.Lyrics)
+		a.render()
+	case "quit":
+		a.quit()
+	}
+}
+
+func (a *app) quit() {
+	if a.capture != nil {
+		a.stopCapture()
+	}
+	a.saveWindow(a.lyr)
+	a.saveWindow(a.spec)
+	mygo.App.Quit()
+}
+
+func (a *app) keepTop() {
+	for _, w := range []*overlayWindow{a.lyr, a.spec} {
+		if !w.visible {
+			w.hwnd = 0
+			continue
+		}
+		if w.hwnd == 0 || !overlay.IsWindow(w.hwnd) {
+			w.hwnd = overlay.FindOwnWindow(w.title, uint32(os.Getpid()))
+		}
+		if w.hwnd != 0 {
+			overlay.RaiseTopmost(w.hwnd)
+		}
+	}
+}
+
+func (a *app) tick() {
+	if !a.lyr.visible {
+		a.updateCapture()
+		return
+	}
+	now := time.Now()
+	if a.lastRaise.IsZero() || now.Sub(a.lastRaise) >= raiseEvery {
+		a.keepTop()
+		a.lastRaise = now
+	}
+	if a.anchor.Playing && (a.cfg.Karaoke || now.Sub(a.lastRender) >= 200*time.Millisecond) {
+		a.render()
+	}
+	if a.cfg.Spectrum && a.spec.visible && a.capture != nil {
+		a.bands = a.capture.Bands()
+		a.repaintWindow(a.spec)
+	}
+	a.updateCapture()
+}
+
+func (a *app) clampToDisplays() {
+	for _, w := range []*overlayWindow{a.lyr, a.spec} {
+		if w.win == nil {
+			continue
+		}
+		x, y := w.win.Position()
+		if q, moved := position.Clamp(position.Point{X: x, Y: y}, w.width, w.height, displays(), 24); moved {
+			w.win.SetPosition(q.X, q.Y)
+			if err := w.store.SaveSized(q, w.width, w.height); err != nil {
+				log.Printf("save %s position: %v", w.role, err)
+			}
+		}
+	}
+}
+
+func (a *app) readStdin(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		m, err := protocol.Parse([]byte(line))
+		if err != nil {
+			if errors.Is(err, protocol.ErrUnknownType) {
+				continue
+			}
+			log.Printf("protocol: %v", err)
+			continue
+		}
+		if m.Kind == "quit" {
+			a.lyr.win.Update(func() { a.quit() })
+			return
+		}
+		a.lyr.win.Update(func() { a.apply(m) })
+	}
+	if sc.Err() != nil {
+		log.Printf("stdin: %v", sc.Err())
+	}
+	a.lyr.win.Update(func() { a.quit() })
+}
+
+func main() {
+	log.SetFlags(0)
+	dataDir := flag.String("data-dir", "", "directory where overlay.json and spectrum.json keep each window's position, width and height")
+	flag.Parse()
+	if *dataDir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			base = "."
+		}
+		*dataDir = base + string(os.PathSeparator) + "ypm-desktop-lyrics"
+	}
+	a := newApp(*dataDir)
+	a.loadSaved()
+	w0, h0 := a.lyr.width, a.lyr.height
+	sw0, sh0 := a.spec.width, a.spec.height
+
+	mygo.App.WhenReady(func() {
+		p := a.initialPosition(w0, h0)
+		a.lyr.win = mygo.NewWindow(mygo.WindowOptions{
+			Title:             windowTitle,
+			Width:             w0,
+			Height:            h0,
+			Position:          &mygo.Point{X: p.X, Y: p.Y},
+			Hidden:            true,
+			Frameless:         true,
+			Transparent:       true,
+			AlwaysOnTop:       true,
+			SkipTaskbar:       true,
+			DisableShadow:     true,
+			DisableResize:     true,
+			DisableMinimize:   true,
+			DisableMaximize:   true,
+			DisableFullScreen: true,
+			Content:           ui.View(a.lyricsView),
+		})
+		sp := a.initialSpecPosition(sw0, sh0)
+		a.spec.win = mygo.NewWindow(mygo.WindowOptions{
+			Title:             spectrumTitle,
+			Width:             sw0,
+			Height:            sh0,
+			Position:          &mygo.Point{X: sp.X, Y: sp.Y},
+			Hidden:            true,
+			Frameless:         true,
+			Transparent:       true,
+			AlwaysOnTop:       true,
+			SkipTaskbar:       true,
+			DisableShadow:     true,
+			DisableResize:     true,
+			DisableMinimize:   true,
+			DisableMaximize:   true,
+			DisableFullScreen: true,
+			Content:           ui.View(a.spectrumView),
+		})
+		for _, w := range []*overlayWindow{a.lyr, a.spec} {
+			w := w
+			w.win.SetIgnoreMouseEvents(a.cfg.Locked)
+			w.win.OnMove(func() {
+				if w.saveTimer != nil {
+					w.saveTimer.Stop()
+				}
+				w.saveTimer = time.AfterFunc(saveEvery, func() {
+					if w.win != nil {
+						w.win.Update(func() { a.saveWindow(w) })
+					}
+				})
+			})
+		}
+		mygo.Screen.OnDisplaysChanged(a.clampToDisplays)
+
+		go func() {
+			t := time.NewTicker(fastTick)
+			defer t.Stop()
+			for range t.C {
+				a.lyr.win.Update(a.tick)
+			}
+		}()
+		go a.readStdin(os.Stdin)
+	})
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
