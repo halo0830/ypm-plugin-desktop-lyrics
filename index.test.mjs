@@ -234,6 +234,41 @@ test("Windows ARM64 is unsupported: no helper is started and x64-only is reporte
   assert.match(host.toasts[0], /x64/);
 });
 
+test("lyrics payload is capped by code points and the UTF-8 byte budget", async () => {
+  const { host, mod } = await load({ lyricSnapshot: { loading: false, lyrics: { lines: [] } } });
+  await until(() => host.spawns.length === 1 && msgs(host.spawns[0]).some((m) => m.type === "lyrics" && m.lines));
+  const p = host.spawns[0];
+  const emoji = "😀";
+  mod.lyricsChanged({ loading: false, lyrics: { lines: [{ start: 0, end: 1000, text: emoji.repeat(600), translation: emoji.repeat(600), words: [{ start: 0, end: 1000, text: emoji.repeat(250) }] }] } });
+  await until(() => msgs(p).some((m) => m.type === "lyrics" && m.lines && m.lines.length === 1 && [...m.lines[0].text].length === 500));
+  const capped = msgs(p).filter((m) => m.type === "lyrics" && m.lines && m.lines.length === 1 && [...m.lines[0].text].length === 500).pop();
+  assert.equal([...capped.lines[0].translation].length, 500);
+  assert.equal([...capped.lines[0].words[0].text].length, 200);
+  assert.equal(capped.lines[0].text, emoji.repeat(500));
+
+  const bigLines = Array.from({ length: 2000 }, (_, i) => ({
+    start: i * 1000,
+    end: (i + 1) * 1000,
+    text: "字".repeat(500),
+    translation: "译".repeat(500),
+    words: Array.from({ length: 100 }, () => ({ start: i * 1000, end: i * 1000 + 500, text: "词".repeat(200) })),
+  }));
+  mod.lyricsChanged({ loading: false, lyrics: { lines: bigLines } });
+  await until(() => msgs(p).some((m) => m.type === "lyrics" && m.lines && m.lines.length > 1 && m.lines[0].text.length === 500));
+  const big = msgs(p).filter((m) => m.type === "lyrics" && m.lines && m.lines.length > 1 && m.lines[0].text.length === 500).pop();
+  const bigBytes = new TextEncoder().encode(JSON.stringify(big)).length;
+  assert.ok(bigBytes <= 8 * 1024 * 1024, "lyrics message is " + bigBytes + " bytes");
+  assert.ok(big.lines.length > 0);
+  assert.ok(big.lines.every((line) => !("words" in line)), "oversized message should drop word timings first");
+
+  mod.lyricsChanged({ loading: false, lyrics: { lrc: "a".repeat(9 * 1024 * 1024) + "中", translation: "译".repeat(1000) } });
+  await until(() => msgs(p).some((m) => m.type === "lyrics" && m.lrc && m.lrc.length > 0 && m.lrc.length < 9 * 1024 * 1024));
+  const largeLrc = msgs(p).filter((m) => m.type === "lyrics" && m.lrc).pop();
+  const lrcBytes = new TextEncoder().encode(JSON.stringify(largeLrc)).length;
+  assert.ok(lrcBytes <= 8 * 1024 * 1024, "LRC message is " + lrcBytes + " bytes");
+  assert.equal("translation" in largeLrc, false);
+});
+
 let failed = 0;
 for (const c of cases) {
   try { await c.fn(); console.log("ok -", c.name); }

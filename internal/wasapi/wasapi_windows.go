@@ -114,6 +114,9 @@ func (c *Capture) Err() error {
 // Bands returns a copy of the current 32 bar heights.
 func (c *Capture) Bands() []float32 { return c.latest.Load() }
 
+// BandsInto copies the current 32 bar heights into dst without allocating.
+func (c *Capture) BandsInto(dst []float32) { c.latest.LoadInto(dst) }
+
 // Done closes when the capture loop has exited.
 func (c *Capture) Done() <-chan struct{} { return c.done }
 
@@ -207,19 +210,35 @@ func (c *Capture) loop(ready chan<- error) {
 	defer c.latest.Clear()
 
 	analyzer := spectrum.NewAnalyzer(format.SampleRate)
-	ticker := time.NewTicker(10 * time.Millisecond)
+	// The overlay paints at about 30 fps, so analyzing at the same cadence
+	// avoids FFT work nobody displays. Smoothing uses the real elapsed time.
+	ticker := time.NewTicker(30 * time.Millisecond)
 	defer ticker.Stop()
+	var scratch []float32
+	lastAnalyze := time.Now()
 	for {
 		select {
 		case <-c.stop:
 			return
 		default:
 		}
-		if err := pump(captureClient, format, analyzer); err != nil {
+		gotSamples, err := pump(captureClient, format, analyzer, &scratch)
+		if err != nil {
 			c.setErr(err)
 			return
 		}
-		c.latest.Store(analyzer.Analyze())
+		now := time.Now()
+		if gotSamples || analyzer.HasSignal() {
+			dt := now.Sub(lastAnalyze)
+			lastAnalyze = now
+			if dt < 2*time.Millisecond {
+				dt = 2 * time.Millisecond
+			}
+			if dt > 100*time.Millisecond {
+				dt = 100 * time.Millisecond
+			}
+			c.latest.Store(analyzer.AnalyzeAfter(dt))
+		}
 		select {
 		case <-c.stop:
 			return
@@ -236,15 +255,17 @@ func coInitialize() error {
 	return nil
 }
 
-// pump drains all packets currently queued in the capture client.
-func pump(captureClient uintptr, f Format, analyzer *spectrum.Analyzer) error {
+// pump drains all packets currently queued in the capture client. It reuses
+// scratch for decoding and reports whether it saw any frames.
+func pump(captureClient uintptr, f Format, analyzer *spectrum.Analyzer, scratch *[]float32) (bool, error) {
+	got := false
 	for {
 		var packet uint32
 		if _, err := comCall(captureClient, 5, uintptr(unsafe.Pointer(&packet))); err != nil {
-			return err
+			return got, err
 		}
 		if packet == 0 {
-			return nil
+			return got, nil
 		}
 		var data uintptr
 		var frames, flags uint32
@@ -252,18 +273,20 @@ func pump(captureClient uintptr, f Format, analyzer *spectrum.Analyzer) error {
 		if _, err := comCall(captureClient, 3,
 			uintptr(unsafe.Pointer(&data)), uintptr(unsafe.Pointer(&frames)), uintptr(unsafe.Pointer(&flags)),
 			uintptr(unsafe.Pointer(&devPos)), uintptr(unsafe.Pointer(&qpcPos))); err != nil {
-			return err
+			return got, err
 		}
 		if frames > 0 {
+			got = true
 			if flags&bufferSilent != 0 || data == 0 {
-				analyzer.Push(make([]float32, int(frames)))
+				analyzer.PushSilence(int(frames))
 			} else {
 				raw := unsafe.Slice((*byte)(ptrFromUintptr(data)), int(frames)*f.BlockAlign)
-				analyzer.Push(DecodeToMono(raw, f))
+				*scratch = DecodeToMonoInto((*scratch)[:0], raw, f)
+				analyzer.Push(*scratch)
 			}
 		}
 		if _, err := comCall(captureClient, 4, uintptr(frames)); err != nil {
-			return err
+			return got, err
 		}
 	}
 }

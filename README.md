@@ -2,7 +2,7 @@
 
 把正在播放的歌词以**全透明背景**悬浮在桌面上。**不改 YesPlayMusic 主程序**：这是一个标准 YesPlayMusic 插件（JS）+ 一个随插件分发的伴生程序（Go + MyGo 绘制悬浮窗）。仅支持 **Windows x64**。
 
-## 功能（v0.7.0）
+## 功能（v0.7.1）
 
 - **两个独立窗口，不共用一个框**：
   - **歌词窗**：只显示歌词。
@@ -24,7 +24,7 @@
 
 要求：**YesPlayMusic 3.2.0 或更新版本**，**Windows 10/11 x64**。不提供 ARM64 版本；在 ARM64 版 YesPlayMusic 上会提示“桌面歌词目前只支持 Windows x64 版本。”，不会启动伴生程序。
 
-1. 打开 YesPlayMusic → 设置 → 插件 → 安装插件：选择 `ypm-plugin-desktop-lyrics-0.7.0.zip`，或粘贴 release 的 `.zip` 地址；本地开发可选“从本地文件夹安装”。
+1. 打开 YesPlayMusic → 设置 → 插件 → 安装插件：选择 `ypm-plugin-desktop-lyrics-0.7.1.zip`，或粘贴 release 的 `.zip` 地址；本地开发可选“从本地文件夹安装”。
 2. 安装对话框列出权限：读取播放状态与歌词（`player: state, lyrics`）和伴生程序路径 `bin/windows-x64/ypm-desktop-lyrics.exe`，确认安装。
 3. 在插件卡片菜单里打开 **“允许运行本地程序”**（默认关闭）。不打开时无法启动悬浮窗，会提示一次。
 4. 播放任意歌曲（本地音乐或插件音乐源都行）→ 歌词窗淡入；若打开频谱，频谱窗默认出现在歌词窗右侧 16 DIP、垂直居中的位置并淡入。

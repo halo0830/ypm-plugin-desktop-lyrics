@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -35,6 +36,7 @@ const (
 	windowTitle   = "YPM Desktop Lyrics Overlay"
 	spectrumTitle = "YPM Desktop Spectrum Overlay"
 	fastTick      = 33 * time.Millisecond
+	slowTick      = 200 * time.Millisecond
 	fadeTick      = 16 * time.Millisecond
 	raiseEvery    = 800 * time.Millisecond
 	saveEvery     = 500 * time.Millisecond
@@ -133,11 +135,26 @@ type app struct {
 	locked     *ui.Signal[bool]
 
 	// Cached TextLayouts for the lyrics canvas.
-	cacheKey               string
+	cacheValid             bool
+	cacheMainText          string
+	cacheSubText           string
+	cacheFontSize          float32
+	cacheWidth             float32
 	cacheMain              *ui.TextLayout
 	cacheSub               *ui.TextLayout
 	cacheMainX, cacheMainY float32
 	cacheSubX, cacheSubY   float32
+
+	// Karaoke timings are recomputed only when the lyric line, lyric data,
+	// translation mode or karaoke switch changes, not on every 30 fps frame.
+	lyricsGen      uint64
+	timingsValid   bool
+	timingsGen     uint64
+	timingsLine    int
+	timingsMode    string
+	timingsKaraoke bool
+	timingsMain    []lyrics.RuneTiming
+	timingsSub     []lyrics.RuneTiming
 
 	lastRaise  time.Time
 	lastRender time.Time
@@ -154,6 +171,10 @@ type app struct {
 	highlighter  *spectrum.Highlighter
 	highlights   []float32
 	lastSpecTick time.Time
+	// Adaptive UI tick: tickGap is written on the UI thread and read by the
+	// timer goroutine; tickWake nudges that goroutine when the gap shrinks.
+	tickGap  atomic.Int64
+	tickWake chan struct{}
 }
 
 // resizeDrag is one press-drag-release on a side grip. side is "left" or
@@ -191,7 +212,9 @@ func newApp(dataDir string) *app {
 		bands:       make([]float32, spectrum.Bands),
 		highlighter: spectrum.NewHighlighter(time.Now().UnixNano()),
 		highlights:  make([]float32, spectrum.Bands),
+		tickWake:    make(chan struct{}, 1),
 	}
+	a.tickGap.Store(int64(slowTick))
 	return a
 }
 
@@ -590,7 +613,6 @@ func (a *app) updateCapture() {
 		return
 	}
 	if a.capture != nil {
-		a.bands = a.capture.Bands()
 		return
 	}
 	if a.captureStarting || time.Now().Before(a.nextCaptureTry) {
@@ -618,6 +640,7 @@ func (a *app) updateCapture() {
 				return
 			}
 			a.capture = cap
+			a.refreshTickGap()
 			go func() {
 				<-cap.Done()
 				if a.lyr.win == nil {
@@ -632,6 +655,7 @@ func (a *app) updateCapture() {
 						a.bands[i] = 0
 					}
 					a.resetHighlights()
+					a.refreshTickGap()
 					if err := cap.Err(); err != nil && !a.captureErrLogged {
 						log.Printf("spectrum: capture stopped: %v", err)
 						a.captureErrLogged = true
@@ -690,11 +714,12 @@ func textXPositions(width, mainW, subW float32) (mainX, subX float32) {
 
 func (a *app) ensureTextLayouts(width float32) {
 	m := a.cfg.MainSize()
-	key := fmt.Sprintf("%s\x00%s\x00%.2f\x00%.2f", a.mainText, a.subText, m, width)
-	if key == a.cacheKey && a.cacheMain != nil {
+	if a.cacheValid && a.cacheMainText == a.mainText && a.cacheSubText == a.subText && a.cacheFontSize == m && a.cacheWidth == width {
 		return
 	}
-	a.cacheKey = key
+	a.cacheValid = true
+	a.cacheMainText, a.cacheSubText = a.mainText, a.subText
+	a.cacheFontSize, a.cacheWidth = m, width
 	attrsMain := s.Of(s.FontSize(m), s.FontWeight(s.Bold), s.MaxLines(1), s.FixedLineHeight(m*1.25))
 	sub := a.cfg.TranslationSize()
 	attrsSub := s.Of(s.FontSize(sub), s.FontWeight(s.Medium), s.MaxLines(1), s.FixedLineHeight(sub*1.25))
@@ -1320,41 +1345,28 @@ func (a *app) render() {
 		cand.mainText = a.placeholder("none")
 	default:
 		pos := a.anchor.PositionAt(time.Now().UnixMilli())
-		line, ok := a.lyrics.LineAt(pos)
-		if !ok {
+		idx := a.lyrics.Index(pos)
+		if idx < 0 {
 			cand.mainText = a.placeholder("none")
 			break
 		}
+		line := a.lyrics.Lines[idx]
 		switch tr {
 		case "original":
 			cand.mainText = line.Text
-			if a.cfg.Karaoke {
-				cand.mainTiming = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
-			}
 		case "translation":
 			if line.Translation != "" {
 				cand.mainText = line.Translation
-				if a.cfg.Karaoke {
-					cand.mainTiming = translationTimings(line.Translation, line.Words, line.Start, line.End)
-				}
 			} else {
 				cand.mainText = line.Text
-				if a.cfg.Karaoke {
-					cand.mainTiming = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
-				}
 			}
 		default:
 			cand.mainText = line.Text
 			if strings.TrimSpace(line.Translation) != "" {
 				cand.subText = line.Translation
 			}
-			if a.cfg.Karaoke {
-				cand.mainTiming = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
-				if cand.subText != "" {
-					cand.subTiming = translationTimings(cand.subText, line.Words, line.Start, line.End)
-				}
-			}
 		}
+		cand.mainTiming, cand.subTiming = a.karaokeTimingsFor(idx, line, tr)
 	}
 
 	w := a.lyr
@@ -1391,11 +1403,14 @@ func (a *app) render() {
 	}
 
 	a.repaintWindow(a.lyr)
-	if a.cfg.Spectrum {
+	// While capture is active tick repaints the spectrum once per frame; a
+	// second repaint here would just repeat the same drawing.
+	if a.cfg.Spectrum && !(a.capture != nil && a.spec.visible) {
 		a.repaintWindow(a.spec)
 	}
 	a.lastRender = time.Now()
 	a.updateCapture()
+	a.refreshTickGap()
 }
 func (a *app) applyPendingLyric(p *pendingLyric) {
 	if p == nil {
@@ -1442,6 +1457,40 @@ func karaokeSpan(words []protocol.Word, start, end int64) (int64, int64) {
 func translationTimings(text string, words []protocol.Word, start, end int64) []lyrics.RuneTiming {
 	ws, we := karaokeSpan(words, start, end)
 	return lyrics.KaraokeTimings(text, nil, ws, we)
+}
+
+// karaokeTimingsFor returns cached per-rune timings for one timed line. The
+// key covers everything that can change them: lyric generation, line index,
+// translation mode and the karaoke switch.
+func (a *app) karaokeTimingsFor(idx int, line lyrics.Line, mode string) (main, sub []lyrics.RuneTiming) {
+	if !a.cfg.Karaoke {
+		return nil, nil
+	}
+	if a.timingsValid && a.timingsGen == a.lyricsGen && a.timingsLine == idx && a.timingsMode == mode && a.timingsKaraoke == a.cfg.Karaoke {
+		return a.timingsMain, a.timingsSub
+	}
+	switch mode {
+	case "original":
+		main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+	case "translation":
+		if line.Translation != "" {
+			main = translationTimings(line.Translation, line.Words, line.Start, line.End)
+		} else {
+			main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+		}
+	default:
+		main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+		if strings.TrimSpace(line.Translation) != "" {
+			sub = translationTimings(line.Translation, line.Words, line.Start, line.End)
+		}
+	}
+	a.timingsValid = true
+	a.timingsGen = a.lyricsGen
+	a.timingsLine = idx
+	a.timingsMode = mode
+	a.timingsKaraoke = a.cfg.Karaoke
+	a.timingsMain, a.timingsSub = main, sub
+	return main, sub
 }
 
 func (a *app) apply(m protocol.Message) {
@@ -1492,12 +1541,14 @@ func (a *app) apply(m protocol.Message) {
 		a.anchor = timeline.Anchor{Position: m.State.Position, At: at, Playing: m.State.Playing, Duration: m.State.Duration}
 		a.render()
 	case "lyrics":
+		a.lyricsGen++
 		a.loading = m.Lyrics.Loading
 		a.lyrics = lyrics.FromProtocol(m.Lyrics)
 		a.render()
 	case "quit":
 		a.quit()
 	}
+	a.refreshTickGap()
 }
 
 func (a *app) quit() {
@@ -1527,6 +1578,7 @@ func (a *app) keepTop() {
 func (a *app) tick() {
 	if !a.lyr.visible {
 		a.updateCapture()
+		a.refreshTickGap()
 		return
 	}
 	now := time.Now()
@@ -1538,7 +1590,7 @@ func (a *app) tick() {
 		a.render()
 	}
 	if a.cfg.Spectrum && a.spec.visible && a.capture != nil {
-		a.bands = a.capture.Bands()
+		a.capture.BandsInto(a.bands)
 		dt := time.Duration(0)
 		if !a.lastSpecTick.IsZero() {
 			dt = now.Sub(a.lastSpecTick)
@@ -1556,6 +1608,51 @@ func (a *app) tick() {
 		a.repaintWindow(a.spec)
 	}
 	a.updateCapture()
+	a.refreshTickGap()
+}
+
+// tickInterval chooses the next UI wake-up. Fast ticks are only needed while
+// karaoke text or live spectrum bars are changing; otherwise a slow tick still
+// checks line changes, topmost state and capture retries.
+func (a *app) tickInterval() time.Duration {
+	fast := a.anchor.Playing && ((a.lyr.visible && a.cfg.Karaoke) || (a.cfg.Spectrum && a.spec.visible && a.capture != nil))
+	if fast {
+		return fastTick
+	}
+	return slowTick
+}
+
+// refreshTickGap publishes the interval to the timer goroutine and wakes it
+// only when the interval changes, so entering/leaving fast animation is
+// immediate without busy-looping.
+func (a *app) refreshTickGap() {
+	want := int64(a.tickInterval())
+	if a.tickGap.Swap(want) == want {
+		return
+	}
+	select {
+	case a.tickWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *app) tickLoop() {
+	timer := time.NewTimer(time.Duration(a.tickGap.Load()))
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+		case <-a.tickWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		a.lyr.win.Update(a.tick)
+		timer.Reset(time.Duration(a.tickGap.Load()))
+	}
 }
 
 func (a *app) clampToDisplays() {
@@ -1573,32 +1670,85 @@ func (a *app) clampToDisplays() {
 	}
 }
 
-func (a *app) readStdin(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		m, err := protocol.Parse([]byte(line))
-		if err != nil {
-			if errors.Is(err, protocol.ErrUnknownType) {
-				continue
+// maxMessageBytes bounds one stdin line. The plugin keeps its own payload well
+// below this; this is a defense against malformed or foreign senders.
+const maxMessageBytes = 16 << 20
+
+// readMessages parses newline-delimited protocol messages from r and calls
+// deliver for each valid one. deliver returns false to stop reading. A line
+// longer than maxMessageBytes is logged and skipped instead of tearing down
+// the whole helper; reading continues with the next line.
+func readMessages(r io.Reader, deliver func(protocol.Message) bool) error {
+	return readMessagesLimit(r, maxMessageBytes, deliver)
+}
+
+func readMessagesLimit(r io.Reader, limit int, deliver func(protocol.Message) bool) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var buf []byte
+	oversized := false
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if len(chunk) > 0 && !oversized {
+			if len(buf)+len(chunk) > limit {
+				oversized = true
+				buf = buf[:0]
+			} else {
+				buf = append(buf, chunk...)
 			}
-			log.Printf("protocol: %v", err)
+		}
+		if isPrefix {
+			if err != nil {
+				return err
+			}
 			continue
 		}
+		if oversized {
+			log.Printf("protocol: message longer than %d bytes skipped", limit)
+		} else {
+			line := strings.TrimSpace(string(buf))
+			if line != "" {
+				m, perr := protocol.Parse([]byte(line))
+				if perr != nil {
+					if !errors.Is(perr, protocol.ErrUnknownType) {
+						log.Printf("protocol: %v", perr)
+					}
+				} else if !deliver(m) {
+					return nil
+				}
+			}
+		}
+		if cap(buf) > 1<<20 {
+			buf = nil
+		} else {
+			buf = buf[:0]
+		}
+		oversized = false
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+func (a *app) readStdin(r io.Reader) {
+	quit := false
+	err := readMessages(r, func(m protocol.Message) bool {
 		if m.Kind == "quit" {
 			a.lyr.win.Update(func() { a.quit() })
-			return
+			quit = true
+			return false
 		}
 		a.lyr.win.Update(func() { a.apply(m) })
+		return true
+	})
+	if err != nil && !quit {
+		log.Printf("stdin: %v", err)
 	}
-	if sc.Err() != nil {
-		log.Printf("stdin: %v", sc.Err())
+	if !quit {
+		a.lyr.win.Update(func() { a.quit() })
 	}
-	a.lyr.win.Update(func() { a.quit() })
 }
 
 func main() {
@@ -1670,13 +1820,7 @@ func main() {
 		}
 		mygo.Screen.OnDisplaysChanged(a.clampToDisplays)
 
-		go func() {
-			t := time.NewTicker(fastTick)
-			defer t.Stop()
-			for range t.C {
-				a.lyr.win.Update(a.tick)
-			}
-		}()
+		go a.tickLoop()
 		go a.readStdin(os.Stdin)
 	})
 	if err := mygo.App.Run(); err != nil {

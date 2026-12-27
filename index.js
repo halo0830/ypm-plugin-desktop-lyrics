@@ -27,6 +27,12 @@ const COLOR_PRESETS = {
 const DEFAULT_SPECTRUM_COLOR = "#8FD3FF";
 const MAX_WORDS_PER_LINE = 256;
 const MAX_WORDS_PER_MESSAGE = 20000;
+// Match the helper's per-field limits (500 runes per line/translation, 200
+// per word) but count Unicode code points so surrogate pairs are never split.
+const MAX_LINE_TEXT = 500;
+const MAX_WORD_TEXT = 200;
+// Keep serialized lyrics comfortably below the helper's 16 MB line limit.
+const MAX_LYRICS_BYTES = 8 * 1024 * 1024;
 
 let proc = null;
 let starting = false;
@@ -45,6 +51,62 @@ let toastShown = false;
 let stopped = false;
 
 const encoder = new TextEncoder();
+
+function truncateCodePoints(s, limit) {
+  if (s.length <= limit) return s;
+  let out = "";
+  let n = 0;
+  for (const ch of s) {
+    if (n++ >= limit) break;
+    out += ch;
+  }
+  return out;
+}
+
+// truncateUtf8 returns the longest prefix of s that fits in maxBytes without
+// splitting a multi-byte UTF-8 sequence.
+function truncateUtf8(s, maxBytes) {
+  if (maxBytes <= 0) return "";
+  const bytes = encoder.encode(s);
+  if (bytes.length <= maxBytes) return s;
+  let end = maxBytes;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return new TextDecoder().decode(bytes.subarray(0, end));
+}
+
+function jsonBytes(value) {
+  return encoder.encode(JSON.stringify(value)).length;
+}
+
+// fitLyricsMessage guarantees the line written to the helper stays under the
+// byte budget. Normal lyrics are returned untouched; only pathological
+// payloads lose word timings/trailing lines, and raw LRC is shortened.
+function fitLyricsMessage(msg, limit = MAX_LYRICS_BYTES) {
+  if (jsonBytes(msg) <= limit) return msg;
+  if (Array.isArray(msg.lines)) {
+    for (const line of msg.lines) delete line.words;
+    if (jsonBytes(msg) <= limit) return msg;
+    let lo = 0;
+    let hi = msg.lines.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = { ...msg, lines: msg.lines.slice(0, mid) };
+      if (jsonBytes(candidate) <= limit) lo = mid;
+      else hi = mid - 1;
+    }
+    msg.lines = msg.lines.slice(0, lo);
+    if (jsonBytes(msg) <= limit) return msg;
+  }
+  if (msg.lrc) {
+    delete msg.translation;
+    const base = jsonBytes({ ...msg, lrc: "" });
+    msg.lrc = truncateUtf8(msg.lrc, Math.max(0, limit - base - 32));
+    if (jsonBytes(msg) <= limit) return msg;
+    delete msg.lrc;
+  }
+  if (msg.translation) delete msg.translation;
+  return msg;
+}
 
 function platformSupported() {
   return host.platform === "windows" && (host.arch === "amd64" || host.arch === "x64");
@@ -137,16 +199,16 @@ function lyricsMsg(snapshot) {
   if (Array.isArray(l.lines) && l.lines.length > 0) {
     let totalWords = 0;
     msg.lines = l.lines.slice(0, 2000).map((x) => {
-      const out = { start: Math.max(0, Math.round(Number(x.start) || 0)), text: String(x.text || "") };
+      const out = { start: Math.max(0, Math.round(Number(x.start) || 0)), text: truncateCodePoints(String(x.text || ""), MAX_LINE_TEXT) };
       if (Number(x.end) > 0) out.end = Math.round(Number(x.end));
-      if (x.translation) out.translation = String(x.translation);
+      if (x.translation) out.translation = truncateCodePoints(String(x.translation), MAX_LINE_TEXT);
       if (Array.isArray(x.words) && x.words.length > 0) {
         const words = [];
         for (const w of x.words) {
           if (words.length >= MAX_WORDS_PER_LINE || totalWords >= MAX_WORDS_PER_MESSAGE) break;
           if (!w) continue;
           const start = Math.max(0, Math.round(Number(w.start) || 0));
-          const item = { start, text: String(w.text == null ? "" : w.text).slice(0, 200) };
+          const item = { start, text: truncateCodePoints(String(w.text == null ? "" : w.text), MAX_WORD_TEXT) };
           const end = Math.round(Number(w.end) || 0);
           if (end > start) item.end = end;
           words.push(item);
@@ -164,7 +226,7 @@ function lyricsMsg(snapshot) {
     msg.lines = [];
   }
   if (l.untimed) msg.untimed = true;
-  return msg;
+  return fitLyricsMessage(msg);
 }
 
 function sendLyrics(snapshot) {

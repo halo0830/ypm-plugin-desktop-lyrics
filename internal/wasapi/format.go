@@ -91,11 +91,21 @@ func ParseFormat(raw []byte) (Format, error) {
 // DecodeToMono converts interleaved frames in the mix format to mono float32
 // in [-1, 1] by averaging the channels.
 func DecodeToMono(data []byte, f Format) []float32 {
+	return DecodeToMonoInto(nil, data, f)
+}
+
+// DecodeToMonoInto is DecodeToMono into a caller-owned buffer. Passing
+// scratch[:0] lets the capture loop reuse one allocation for every packet.
+func DecodeToMonoInto(dst []float32, data []byte, f Format) []float32 {
 	if f.Channels <= 0 || f.BlockAlign <= 0 {
 		return nil
 	}
 	frames := len(data) / f.BlockAlign
-	out := make([]float32, 0, frames)
+	if cap(dst) < frames {
+		dst = make([]float32, frames)
+	} else {
+		dst = dst[:frames]
+	}
 	step := f.BlockAlign / f.Channels
 	for i := 0; i < frames; i++ {
 		base := i * f.BlockAlign
@@ -122,7 +132,7 @@ func DecodeToMono(data []byte, f Format) []float32 {
 			}
 			sum += v
 		}
-		out = append(out, float32(sum/float64(f.Channels)))
+		dst[i] = float32(sum / float64(f.Channels))
 	}
-	return out
+	return dst
 }

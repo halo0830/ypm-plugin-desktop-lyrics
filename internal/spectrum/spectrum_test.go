@@ -70,7 +70,7 @@ func TestAnalyzerOnesAndSilence(t *testing.T) {
 func TestAnalyzerAttackFasterThanRelease(t *testing.T) {
 	a := NewAnalyzer(48000)
 	a.Push(tone(48000, 2000, 1024))
-	rise := a.Analyze()
+	rise := append([]float32(nil), a.Analyze()...)
 	// Silence: one frame falls back only by the release factor.
 	a.Push(make([]float32, 1024))
 	// Push keeps the previous 1024 samples? The ring now has only zeros for

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"unicode/utf8"
 )
 
 // Version is the protocol version the helper speaks.
@@ -243,13 +244,22 @@ func (l Lyrics) Normalize() Lyrics {
 		}
 		l.Lines[i] = line
 	}
-	if len(l.LRC) > 512*1024 {
-		l.LRC = l.LRC[:512*1024]
-	}
-	if len(l.Translation) > 512*1024 {
-		l.Translation = l.Translation[:512*1024]
-	}
+	l.LRC = truncateUTF8Bytes(l.LRC, 512*1024)
+	l.Translation = truncateUTF8Bytes(l.Translation, 512*1024)
 	return l
+}
+
+// truncateUTF8Bytes bounds s to max bytes without cutting a UTF-8 sequence in
+// the middle (which would otherwise turn the last character into U+FFFD).
+func truncateUTF8Bytes(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // cleanWord removes control characters and bounds the length in runes, but
