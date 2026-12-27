@@ -316,3 +316,40 @@ func TestFadeEaseEndpointsAndMonotonicity(t *testing.T) {
 		}
 	}
 }
+
+func TestSpectrumHighlightColor(t *testing.T) {
+	cases := []struct {
+		hex     string
+		r, g, b uint8
+	}{
+		{"#8FD3FF", 224, 243, 255}, // default sky blue: 72% toward white
+		{"#ff8fab", 255, 224, 231}, // lower-case pink
+		{"#FF0000", 255, 184, 184}, // pure red keeps red and lifts G/B
+		{"bad", 224, 243, 255},     // invalid hex falls back to sky blue
+		{"", 224, 243, 255},
+	}
+	for _, tc := range cases {
+		r, g, b := spectrumHighlightRGB(tc.hex)
+		if r != tc.r || g != tc.g || b != tc.b {
+			t.Errorf("spectrumHighlightRGB(%q)=(%d,%d,%d) want (%d,%d,%d)", tc.hex, r, g, b, tc.r, tc.g, tc.b)
+		}
+	}
+}
+
+func TestBandValueClamps(t *testing.T) {
+	if got := bandValue(nil, 0); got != 0 {
+		t.Errorf("bandValue(nil)=%v want 0", got)
+	}
+	if got := bandValue([]float32{-1, 0.5, 2}, 0); got != 0 {
+		t.Errorf("negative band=%v want 0", got)
+	}
+	if got := bandValue([]float32{-1, 0.5, 2}, 1); got != 0.5 {
+		t.Errorf("mid band=%v want 0.5", got)
+	}
+	if got := bandValue([]float32{-1, 0.5, 2}, 2); got != 1 {
+		t.Errorf("over band=%v want 1", got)
+	}
+	if got := bandValue([]float32{0.5}, 5); got != 0 {
+		t.Errorf("missing band=%v want 0", got)
+	}
+}

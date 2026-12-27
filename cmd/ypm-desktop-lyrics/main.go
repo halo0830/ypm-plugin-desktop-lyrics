@@ -149,6 +149,11 @@ type app struct {
 	nextCaptureTry   time.Time
 	bands            []float32
 	fadeScheduled    bool
+	// Random highlight effect for the spectrum window. Updated on the UI
+	// thread in tick; drawSpectrum only reads highlights.
+	highlighter  *spectrum.Highlighter
+	highlights   []float32
+	lastSpecTick time.Time
 }
 
 // resizeDrag is one press-drag-release on a side grip. side is "left" or
@@ -180,10 +185,12 @@ func newApp(dataDir string) *app {
 			height:  spectrumWindowH,
 			opacity: 1,
 		},
-		cfg:       cfg,
-		layoutSig: ui.NewSignal(0),
-		locked:    ui.NewSignal(true),
-		bands:     make([]float32, spectrum.Bands),
+		cfg:         cfg,
+		layoutSig:   ui.NewSignal(0),
+		locked:      ui.NewSignal(true),
+		bands:       make([]float32, spectrum.Bands),
+		highlighter: spectrum.NewHighlighter(time.Now().UnixNano()),
+		highlights:  make([]float32, spectrum.Bands),
 	}
 	return a
 }
@@ -555,6 +562,20 @@ func (a *app) stopCapture() {
 	for i := range a.bands {
 		a.bands[i] = 0
 	}
+	a.resetHighlights()
+}
+
+// resetHighlights clears the random spectrum highlight and its animation so
+// no highlight is left behind while capture is stopped (paused, silent track
+// changes, spectrum hidden, etc.).
+func (a *app) resetHighlights() {
+	if a.highlighter != nil {
+		a.highlighter.Reset()
+	}
+	for i := range a.highlights {
+		a.highlights[i] = 0
+	}
+	a.lastSpecTick = time.Time{}
 }
 
 // updateCapture starts or stops loopback capture according to the settings
@@ -610,6 +631,7 @@ func (a *app) updateCapture() {
 					for i := range a.bands {
 						a.bands[i] = 0
 					}
+					a.resetHighlights()
 					if err := cap.Err(); err != nil && !a.captureErrLogged {
 						log.Printf("spectrum: capture stopped: %v", err)
 						a.captureErrLogged = true
@@ -773,6 +795,38 @@ func (a *app) karaokeColorAt(timings []lyrics.RuneTiming, pos int64) func(int) (
 	}
 }
 
+// spectrumHighlightRGB returns the lit color of a highlighted bar: the
+// spectrum color mixed 72% toward white, clamped to [0,255]. Invalid hex falls
+// back to the default spectrum color, matching spectrumColor.
+func spectrumHighlightRGB(hex string) (uint8, uint8, uint8) {
+	hex = strings.TrimSpace(hex)
+	r, g, b := uint64(0x8F), uint64(0xD3), uint64(0xFF)
+	if len(hex) == 7 && hex[0] == '#' {
+		if v, err := strconv.ParseUint(hex[1:], 16, 32); err == nil {
+			r, g, b = (v>>16)&0xFF, (v>>8)&0xFF, v&0xFF
+		}
+	}
+	mix := func(c uint64) uint8 {
+		return uint8(math.Round(float64(c) + (255-float64(c))*0.72))
+	}
+	return mix(r), mix(g), mix(b)
+}
+
+// bandValue returns a clamped band height in [0,1]; missing bands are silent.
+func bandValue(bands []float32, i int) float32 {
+	v := float32(0)
+	if i >= 0 && i < len(bands) {
+		v = bands[i]
+	}
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
 func (a *app) drawSpectrum(p *ui.Painter, r ui.Rect) {
 	if r.W <= 0 || r.H <= 0 {
 		return
@@ -797,21 +851,63 @@ func (a *app) drawSpectrum(p *ui.Painter, r ui.Rect) {
 		return
 	}
 	maxH := r.H
+	hiR, hiG, hiB := spectrumHighlightRGB(a.cfg.SpectrumColor)
+
+	// Pass 1: soft halos behind highlighted bars, clamped to the content
+	// rect so the glow never spills outside the spectrum window's padding.
+	const haloPad = float32(1.25)
 	for i := 0; i < n; i++ {
-		v := float32(0)
-		if i < len(a.bands) {
-			v = a.bands[i]
+		h := float32(0)
+		if i < len(a.highlights) {
+			h = a.highlights[i]
 		}
-		if v < 0 {
-			v = 0
+		if h <= 0.001 {
+			continue
 		}
-		if v > 1 {
-			v = 1
-		}
-		h := 2 + v*(maxH-2)
+		bh := 2 + bandValue(a.bands, i)*(maxH-2)
 		x := r.X + float32(i)*(barW+gap)
-		y := r.Y + maxH - h
-		p.Fill(ui.Rect{X: x, Y: y, W: barW, H: h}, col, barW/2)
+		y := r.Y + maxH - bh
+		hx, hy := x-haloPad, y-haloPad
+		hw, hh := barW+2*haloPad, bh+2*haloPad
+		if hx < r.X {
+			hw -= r.X - hx
+			hx = r.X
+		}
+		if hx+hw > r.X+r.W {
+			hw = r.X + r.W - hx
+		}
+		if hy < r.Y {
+			hh -= r.Y - hy
+			hy = r.Y
+		}
+		if hy+hh > r.Y+r.H {
+			hh = r.Y + r.H - hy
+		}
+		if hw > 0 && hh > 0 {
+			p.Fill(ui.Rect{X: hx, Y: hy, W: hw, H: hh}, s.RGBA(hiR, hiG, hiB, 0.16*h), (barW+2*haloPad)/2)
+		}
+	}
+
+	// Pass 2: normal bars, with a lit-to-transparent gradient overlay on
+	// highlighted ones (bright top fading to the base color at the foot).
+	for i := 0; i < n; i++ {
+		v := bandValue(a.bands, i)
+		bh := 2 + v*(maxH-2)
+		x := r.X + float32(i)*(barW+gap)
+		y := r.Y + maxH - bh
+		barRect := ui.Rect{X: x, Y: y, W: barW, H: bh}
+		p.Fill(barRect, col, barW/2)
+		h := float32(0)
+		if i < len(a.highlights) {
+			h = a.highlights[i]
+		}
+		if h > 0.001 {
+			p.FillGradient(barRect, ui.LinearGradient{
+				From:  s.RGBA(hiR, hiG, hiB, 0.95*h),
+				To:    s.RGBA(hiR, hiG, hiB, 0),
+				Angle: 180,
+			}, barW/2)
+		}
 	}
 }
 
@@ -1443,6 +1539,20 @@ func (a *app) tick() {
 	}
 	if a.cfg.Spectrum && a.spec.visible && a.capture != nil {
 		a.bands = a.capture.Bands()
+		dt := time.Duration(0)
+		if !a.lastSpecTick.IsZero() {
+			dt = now.Sub(a.lastSpecTick)
+			if dt < 0 {
+				dt = 0
+			}
+			if dt > 100*time.Millisecond {
+				dt = 100 * time.Millisecond
+			}
+		}
+		a.lastSpecTick = now
+		if a.highlighter != nil {
+			a.highlights = a.highlighter.Update(dt, a.bands)
+		}
 		a.repaintWindow(a.spec)
 	}
 	a.updateCapture()

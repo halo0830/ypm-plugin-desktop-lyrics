@@ -4,3 +4,16 @@ dist/
 .tmp-*
 *.log
 *.exe~
+# Personal / runtime configuration: never commit
+overlay.json
+spectrum.json
+data/
+.env
+.env.*
+.vscode/
+.idea/
+.claude/
+.codex/
+*.local.*
+*.pem
+*.key
