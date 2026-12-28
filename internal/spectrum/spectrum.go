@@ -10,7 +10,7 @@ import (
 
 const (
 	FFTSize = 1024
-	Bands   = 32
+	Bands   = 24
 	FMin    = 60.0
 	FMax    = 14000.0
 	floorDB = -70.0

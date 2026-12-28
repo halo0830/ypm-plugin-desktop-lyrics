@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -37,6 +38,8 @@ const (
 	spectrumTitle = "YPM Desktop Spectrum Overlay"
 	fastTick      = 33 * time.Millisecond
 	slowTick      = 200 * time.Millisecond
+	staticTick    = 800 * time.Millisecond
+	minWakeGap    = 10 * time.Millisecond
 	fadeTick      = 16 * time.Millisecond
 	raiseEvery    = 800 * time.Millisecond
 	saveEvery     = 500 * time.Millisecond
@@ -156,6 +159,11 @@ type app struct {
 	timingsMain    []lyrics.RuneTiming
 	timingsSub     []lyrics.RuneTiming
 
+	// Lyric animation gating. While no rune is actively sweeping, the UI wakes
+	// only at the next rune/line start (or at the static maintenance tick).
+	karaokeWasActive bool
+	karaokeNextAt    time.Time
+
 	lastRaise  time.Time
 	lastRender time.Time
 
@@ -165,16 +173,32 @@ type app struct {
 	captureErrLogged bool
 	nextCaptureTry   time.Time
 	bands            []float32
-	fadeScheduled    bool
+	// Cached spectrum inputs last painted by tick. While both the bars and
+	// highlight levels stay identical, repainting would draw the same frame.
+	spectrumDrawn   bool
+	drawnBands      [spectrum.Bands]float32
+	drawnHighlights [spectrum.Bands]float32
+	// Effective painter scale, recorded by drawSpectrum for tick's pixel
+	// quantization. The painter reads these snapped values, not the raw bars.
+	specScale     float32
+	specMaxH      float32
+	fadeScheduled bool
 	// Random highlight effect for the spectrum window. Updated on the UI
 	// thread in tick; drawSpectrum only reads highlights.
 	highlighter  *spectrum.Highlighter
 	highlights   []float32
+	specBars     [spectrum.Bands]float32
+	specHi       [spectrum.Bands]float32
 	lastSpecTick time.Time
 	// Adaptive UI tick: tickGap is written on the UI thread and read by the
 	// timer goroutine; tickWake nudges that goroutine when the gap shrinks.
 	tickGap  atomic.Int64
 	tickWake chan struct{}
+
+	// Palette parsed once per config change instead of once per frame.
+	textR, textG, textB       uint8
+	specR, specG, specB       uint8
+	specHiR, specHiG, specHiB uint8
 }
 
 // resizeDrag is one press-drag-release on a side grip. side is "left" or
@@ -212,9 +236,11 @@ func newApp(dataDir string) *app {
 		bands:       make([]float32, spectrum.Bands),
 		highlighter: spectrum.NewHighlighter(time.Now().UnixNano()),
 		highlights:  make([]float32, spectrum.Bands),
+		specScale:   1,
 		tickWake:    make(chan struct{}, 1),
 	}
 	a.tickGap.Store(int64(slowTick))
+	a.refreshPalette()
 	return a
 }
 
@@ -278,13 +304,99 @@ func rgba(hex string, alpha float32) s.Color {
 }
 
 func spectrumColor(hex string, alpha float32) s.Color {
-	hex = strings.TrimSpace(hex)
-	if len(hex) == 7 && hex[0] == '#' {
-		if v, err := strconv.ParseUint(hex[1:], 16, 32); err == nil {
-			return s.RGBA(uint8(v>>16), uint8(v>>8), uint8(v), alpha)
-		}
+	if r, g, b, ok := parseHexRGB(hex); ok {
+		return s.RGBA(r, g, b, alpha)
 	}
 	return s.RGBA(0x8F, 0xD3, 0xFF, alpha)
+}
+
+func parseHexRGB(hex string) (r, g, b uint8, ok bool) {
+	hex = strings.TrimSpace(hex)
+	if len(hex) != 7 || hex[0] != '#' {
+		return 0, 0, 0, false
+	}
+	v, err := strconv.ParseUint(hex[1:], 16, 32)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return uint8(v >> 16), uint8(v >> 8), uint8(v), true
+}
+
+func highlightMix(c uint8) uint8 {
+	return uint8(math.Round(float64(c) + (255-float64(c))*0.72))
+}
+
+// refreshPalette parses the configured colors after a config change. Drawing
+// code then builds colors from these bytes without parsing hex on every frame.
+func (a *app) refreshPalette() {
+	r, g, b, ok := parseHexRGB(a.cfg.Color)
+	if !ok {
+		r, g, b = 0xFF, 0xFF, 0xFF
+	}
+	a.textR, a.textG, a.textB = r, g, b
+	sr, sg, sb, ok := parseHexRGB(a.cfg.SpectrumColor)
+	if !ok {
+		sr, sg, sb = 0x8F, 0xD3, 0xFF
+	}
+	a.specR, a.specG, a.specB = sr, sg, sb
+	a.specHiR, a.specHiG, a.specHiB = highlightMix(sr), highlightMix(sg), highlightMix(sb)
+}
+
+func bandsEqual(a, b []float32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+const highlightQuantSteps = 64
+
+// spectrumBarValue snaps a normalized bar height to whole device pixels so
+// changes smaller than a pixel do not cause a full-window repaint. contentH is
+// the spectrum content height in DIP and scale is device pixels per DIP.
+func spectrumBarValue(v, contentH, scale float32) float32 {
+	if v < 0 || math.IsNaN(float64(v)) {
+		v = 0
+	} else if v > 1 {
+		v = 1
+	}
+	if contentH <= 2 || scale <= 0 {
+		return v
+	}
+	bh := 2 + v*(contentH-2)
+	px := math.Round(float64(bh * scale))
+	minPx := math.Round(float64(2 * scale))
+	maxPx := math.Round(float64(contentH * scale))
+	if px < minPx {
+		px = minPx
+	}
+	if px > maxPx {
+		px = maxPx
+	}
+	out := float32((px/float64(scale) - 2) / float64(contentH-2))
+	if out < 0 {
+		out = 0
+	} else if out > 1 {
+		out = 1
+	}
+	return out
+}
+
+// spectrumHighlightValue snaps the highlight level to 1/64 steps. Alpha changes
+// below that are imperceptible but would otherwise repaint every fade frame.
+func spectrumHighlightValue(h float32) float32 {
+	if h < 0 || math.IsNaN(float64(h)) {
+		return 0
+	}
+	if h > 1 {
+		h = 1
+	}
+	return float32(math.Round(float64(h*highlightQuantSteps))) / highlightQuantSteps
 }
 
 func displays() []position.Rect {
@@ -406,6 +518,9 @@ func resizedSpectrumLeft(startWidth int, dx float64) int {
 func (a *app) repaintWindow(w *overlayWindow) {
 	if !w.elsReady {
 		return
+	}
+	if w.role == "spectrum" {
+		a.spectrumDrawn = false
 	}
 	w.rootEl.Repaint()
 	w.canvasEl.Repaint()
@@ -598,7 +713,11 @@ func (a *app) resetHighlights() {
 	for i := range a.highlights {
 		a.highlights[i] = 0
 	}
+	for i := range a.specBars {
+		a.specBars[i], a.specHi[i] = 0, 0
+	}
 	a.lastSpecTick = time.Time{}
+	a.spectrumDrawn = false
 }
 
 // updateCapture starts or stops loopback capture according to the settings
@@ -771,7 +890,7 @@ func (a *app) drawText(p *ui.Painter, r ui.Rect) {
 	top := (r.H - mainLineHeight(a.cfg)) / 2
 	a.ensureTextLayouts(contentW)
 	ox, oy := r.X+left, r.Y+top
-	textColor := rgba(a.cfg.Color, 1)
+	textColor := s.RGBA(a.textR, a.textG, a.textB, 1)
 	shadowA := s.RGBA(0, 0, 0, 0.50)
 	shadowB := s.RGBA(0, 0, 0, 0.35)
 	drawShadows := func(l *ui.TextLayout, x, y float32) {
@@ -799,8 +918,8 @@ func (a *app) karaokeColorAt(timings []lyrics.RuneTiming, pos int64) func(int) (
 	if !a.cfg.Karaoke || len(timings) == 0 {
 		return nil
 	}
-	textColor := rgba(a.cfg.Color, 1)
-	base := rgba(a.cfg.Color, 0.40)
+	textColor := s.RGBA(a.textR, a.textG, a.textB, 1)
+	base := s.RGBA(a.textR, a.textG, a.textB, 0.40)
 	return func(i int) (s.Color, bool) {
 		if i < 0 || i >= len(timings) {
 			return base, true
@@ -816,7 +935,7 @@ func (a *app) karaokeColorAt(timings []lyrics.RuneTiming, pos int64) func(int) (
 			return base, true
 		}
 		f := float32(pos-t.Start) / float32(t.End-t.Start)
-		return rgba(a.cfg.Color, 0.40+0.60*f), true
+		return s.RGBA(a.textR, a.textG, a.textB, 0.40+0.60*f), true
 	}
 }
 
@@ -824,17 +943,11 @@ func (a *app) karaokeColorAt(timings []lyrics.RuneTiming, pos int64) func(int) (
 // spectrum color mixed 72% toward white, clamped to [0,255]. Invalid hex falls
 // back to the default spectrum color, matching spectrumColor.
 func spectrumHighlightRGB(hex string) (uint8, uint8, uint8) {
-	hex = strings.TrimSpace(hex)
-	r, g, b := uint64(0x8F), uint64(0xD3), uint64(0xFF)
-	if len(hex) == 7 && hex[0] == '#' {
-		if v, err := strconv.ParseUint(hex[1:], 16, 32); err == nil {
-			r, g, b = (v>>16)&0xFF, (v>>8)&0xFF, v&0xFF
-		}
+	r, g, b, ok := parseHexRGB(hex)
+	if !ok {
+		r, g, b = 0x8F, 0xD3, 0xFF
 	}
-	mix := func(c uint64) uint8 {
-		return uint8(math.Round(float64(c) + (255-float64(c))*0.72))
-	}
-	return mix(r), mix(g), mix(b)
+	return highlightMix(r), highlightMix(g), highlightMix(b)
 }
 
 // bandValue returns a clamped band height in [0,1]; missing bands are silent.
@@ -865,7 +978,7 @@ func (a *app) drawSpectrum(p *ui.Painter, r ui.Rect) {
 	if r.W <= 0 || r.H <= 0 {
 		return
 	}
-	col := spectrumColor(a.cfg.SpectrumColor, 0.85)
+	col := s.RGBA(a.specR, a.specG, a.specB, 0.85)
 	gap := float32(2)
 	if r.W < 180 {
 		gap = 1
@@ -876,20 +989,25 @@ func (a *app) drawSpectrum(p *ui.Painter, r ui.Rect) {
 		return
 	}
 	maxH := r.H
-	hiR, hiG, hiB := spectrumHighlightRGB(a.cfg.SpectrumColor)
+	hiR, hiG, hiB := a.specHiR, a.specHiG, a.specHiB
+	scale := p.Scale()
+	if scale <= 0 {
+		scale = 1
+	}
+	a.specScale = scale
+	a.specMaxH = maxH
 
-	// Pass 1: soft halos behind highlighted bars, clamped to the content
-	// rect so the glow never spills outside the spectrum window's padding.
+	// tick already snapped specBars/specHi to device pixels and highlight
+	// levels, so this frame and the dirty check use the same visual values.
+	// Pass 1: soft halos behind highlighted bars, clamped to the content rect
+	// so the glow never spills outside the spectrum window's padding.
 	const haloPad = float32(1.25)
 	for i := 0; i < n; i++ {
-		h := float32(0)
-		if i < len(a.highlights) {
-			h = a.highlights[i]
-		}
+		h := a.specHi[i]
 		if h <= 0.001 {
 			continue
 		}
-		bh := 2 + bandValue(a.bands, i)*(maxH-2)
+		bh := 2 + bandValue(a.specBars[:], i)*(maxH-2)
 		x := r.X + float32(i)*(barW+gap)
 		y := r.Y + maxH - bh
 		hx, hy := x-haloPad, y-haloPad
@@ -916,16 +1034,13 @@ func (a *app) drawSpectrum(p *ui.Painter, r ui.Rect) {
 	// Pass 2: normal bars, with a lit-to-transparent gradient overlay on
 	// highlighted ones (bright top fading to the base color at the foot).
 	for i := 0; i < n; i++ {
-		v := bandValue(a.bands, i)
+		v := bandValue(a.specBars[:], i)
 		bh := 2 + v*(maxH-2)
 		x := r.X + float32(i)*(barW+gap)
 		y := r.Y + maxH - bh
 		barRect := ui.Rect{X: x, Y: y, W: barW, H: bh}
 		p.Fill(barRect, col, barW/2)
-		h := float32(0)
-		if i < len(a.highlights) {
-			h = a.highlights[i]
-		}
+		h := a.specHi[i]
 		if h > 0.001 {
 			p.FillGradient(barRect, ui.LinearGradient{
 				From:  s.RGBA(hiR, hiG, hiB, 0.95*h),
@@ -1292,6 +1407,9 @@ func (a *app) setWindowVisible(w *overlayWindow, want bool) {
 	if w.win == nil || w.wantVisible == want {
 		return
 	}
+	if w.role == "spectrum" {
+		a.spectrumDrawn = false
+	}
 	w.wantVisible = want
 	if want {
 		w.linePending, w.lineOut = nil, false
@@ -1315,6 +1433,7 @@ func (a *app) setDisplayed(p *pendingLyric) {
 	a.mainText, a.subText = p.mainText, p.subText
 	a.mainTiming, a.subTiming = p.mainTiming, p.subTiming
 	a.repaintWindow(a.lyr)
+	a.refreshTickGap()
 }
 
 // render updates what the painters draw from the current position, state and
@@ -1326,6 +1445,7 @@ func (a *app) render() {
 		return
 	}
 	if !a.hasState || a.state.Track == nil {
+		a.karaokeWasActive = false
 		a.setWindowVisible(a.lyr, false)
 		a.setWindowVisible(a.spec, false)
 		a.stopCapture()
@@ -1408,7 +1528,9 @@ func (a *app) render() {
 	if a.cfg.Spectrum && !(a.capture != nil && a.spec.visible) {
 		a.repaintWindow(a.spec)
 	}
-	a.lastRender = time.Now()
+	now := time.Now()
+	a.lastRender = now
+	a.karaokeWasActive = a.karaokeAnimatingAt(a.anchor.PositionAt(now.UnixMilli()))
 	a.updateCapture()
 	a.refreshTickGap()
 }
@@ -1469,19 +1591,22 @@ func (a *app) karaokeTimingsFor(idx int, line lyrics.Line, mode string) (main, s
 	if a.timingsValid && a.timingsGen == a.lyricsGen && a.timingsLine == idx && a.timingsMode == mode && a.timingsKaraoke == a.cfg.Karaoke {
 		return a.timingsMain, a.timingsSub
 	}
+	// Bound only the uniform fallback for lines without usable word timings.
+	// Valid word timings and translations over their span ignore this end.
+	end := lyrics.PlainSweepEnd(line.Text, line.Start, line.End)
 	switch mode {
 	case "original":
-		main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+		main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, end)
 	case "translation":
 		if line.Translation != "" {
-			main = translationTimings(line.Translation, line.Words, line.Start, line.End)
+			main = translationTimings(line.Translation, line.Words, line.Start, end)
 		} else {
-			main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+			main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, end)
 		}
 	default:
-		main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, line.End)
+		main = lyrics.KaraokeTimings(line.Text, line.Words, line.Start, end)
 		if strings.TrimSpace(line.Translation) != "" {
-			sub = translationTimings(line.Translation, line.Words, line.Start, line.End)
+			sub = translationTimings(line.Translation, line.Words, line.Start, end)
 		}
 	}
 	a.timingsValid = true
@@ -1493,11 +1618,87 @@ func (a *app) karaokeTimingsFor(idx int, line lyrics.Line, mode string) (main, s
 	return main, sub
 }
 
+func timingActiveAt(timings []lyrics.RuneTiming, pos int64) bool {
+	for _, t := range timings {
+		if t.End > t.Start && pos >= t.Start && pos < t.End {
+			return true
+		}
+	}
+	return false
+}
+
+func nextTimingStart(timings []lyrics.RuneTiming, pos int64) (int64, bool) {
+	var next int64
+	found := false
+	for _, t := range timings {
+		if t.End > t.Start && t.Start > pos && (!found || t.Start < next) {
+			next, found = t.Start, true
+		}
+	}
+	return next, found
+}
+
+func (a *app) karaokeAnimatingAt(pos int64) bool {
+	return a.cfg.Karaoke && (timingActiveAt(a.mainTiming, pos) || timingActiveAt(a.subTiming, pos))
+}
+
+// nextLyricEvent is the next position at which the displayed text or its
+// karaoke highlight can change: a later rune's start, or the next line's start.
+func (a *app) nextLyricEvent(pos int64) (int64, bool) {
+	lines := a.lyrics.Lines
+	if len(lines) == 0 || a.lyrics.Untimed {
+		return 0, false
+	}
+	idx := a.lyrics.Index(pos)
+	if idx < 0 {
+		return 0, false
+	}
+	if pos < lines[0].Start {
+		return lines[0].Start, true
+	}
+	var next int64
+	found := false
+	consider := func(v int64, ok bool) {
+		if ok && (!found || v < next) {
+			next, found = v, true
+		}
+	}
+	consider(nextTimingStart(a.mainTiming, pos))
+	consider(nextTimingStart(a.subTiming, pos))
+	if idx+1 < len(lines) {
+		consider(lines[idx+1].Start, lines[idx+1].Start > pos)
+	}
+	return next, found
+}
+
+// scheduleLyricWake records when the next rune or lyric line starts while the
+// current frame is static. Line changes are scheduled even with karaoke off,
+// so untouched lyrics do not need a polling fallback. It never updates
+// karaokeWasActive: that flag must reflect the last painted frame so the
+// fully-sung final frame is not skipped.
+func (a *app) scheduleLyricWake(now time.Time) {
+	a.karaokeNextAt = time.Time{}
+	if !a.anchor.Playing || !a.hasState || a.state.Track == nil || !a.lyr.visible {
+		return
+	}
+	pos := a.anchor.PositionAt(now.UnixMilli())
+	if a.karaokeAnimatingAt(pos) {
+		return
+	}
+	target, ok := a.nextLyricEvent(pos)
+	if !ok || target <= pos {
+		return
+	}
+	a.karaokeNextAt = now.Add(time.Duration(target-pos) * time.Millisecond)
+}
+
 func (a *app) apply(m protocol.Message) {
 	switch m.Kind {
 	case "config":
 		old := a.cfg
 		a.cfg = m.Config
+		a.refreshPalette()
+		a.spectrumDrawn = false
 		a.locked.Set(a.cfg.Locked)
 		if !a.lyr.hasCustomHeight {
 			a.lyr.height = heightFor(a.cfg)
@@ -1586,7 +1787,7 @@ func (a *app) tick() {
 		a.keepTop()
 		a.lastRaise = now
 	}
-	if a.anchor.Playing && (a.cfg.Karaoke || now.Sub(a.lastRender) >= 200*time.Millisecond) {
+	if a.karaokeRenderDue(now) {
 		a.render()
 	}
 	if a.cfg.Spectrum && a.spec.visible && a.capture != nil {
@@ -1605,19 +1806,79 @@ func (a *app) tick() {
 		if a.highlighter != nil {
 			a.highlights = a.highlighter.Update(dt, a.bands)
 		}
-		a.repaintWindow(a.spec)
+		// Snap to visible device pixels and highlight steps before comparing.
+		// Quiet decay and sub-pixel jitter then leave the painted frame intact.
+		contentH := a.specMaxH
+		if contentH <= 0 {
+			contentH = float32(a.spec.height) - 2*spectrumPadY
+		}
+		scale := a.specScale
+		if scale <= 0 {
+			scale = 1
+		}
+		for i := range a.specBars {
+			a.specBars[i] = spectrumBarValue(a.bands[i], contentH, scale)
+			a.specHi[i] = spectrumHighlightValue(a.highlights[i])
+		}
+		if !a.spectrumDrawn || !bandsEqual(a.specBars[:], a.drawnBands[:]) || !bandsEqual(a.specHi[:], a.drawnHighlights[:]) {
+			a.repaintWindow(a.spec)
+			copy(a.drawnBands[:], a.specBars[:])
+			copy(a.drawnHighlights[:], a.specHi[:])
+			a.spectrumDrawn = true
+		}
 	}
 	a.updateCapture()
 	a.refreshTickGap()
 }
 
-// tickInterval chooses the next UI wake-up. Fast ticks are only needed while
-// karaoke text or live spectrum bars are changing; otherwise a slow tick still
-// checks line changes, topmost state and capture retries.
+// tickInterval chooses the next UI wake-up. Fast ticks are only needed while a
+// rune is actively sweeping or live spectrum bars are visible. Static karaoke
+// sleeps until the next rune/line start (or the maintenance tick), and karaoke
+// without rune times does not wake to render at all.
 func (a *app) tickInterval() time.Duration {
-	fast := a.anchor.Playing && ((a.lyr.visible && a.cfg.Karaoke) || (a.cfg.Spectrum && a.spec.visible && a.capture != nil))
-	if fast {
-		return fastTick
+	return a.tickIntervalAt(time.Now())
+}
+
+// karaokeRenderDue reports whether tick should repaint the lyrics. Besides an
+// active rune or a due scheduled event (including a plain line change), one
+// extra frame is needed right after the last sweep ends so the fully-sung line
+// is painted before going static. Static lyrics never use a polling fallback.
+func (a *app) karaokeRenderDue(now time.Time) bool {
+	if !a.anchor.Playing {
+		return false
+	}
+	pos := a.anchor.PositionAt(now.UnixMilli())
+	activeNow := a.karaokeAnimatingAt(pos)
+	if activeNow || (a.karaokeWasActive && !activeNow) {
+		return true
+	}
+	if !a.karaokeNextAt.IsZero() && !now.Before(a.karaokeNextAt) {
+		return true
+	}
+	return false
+}
+
+func (a *app) tickIntervalAt(now time.Time) time.Duration {
+	if a.anchor.Playing {
+		pos := a.anchor.PositionAt(now.UnixMilli())
+		if a.lyr.visible && a.karaokeAnimatingAt(pos) {
+			return fastTick
+		}
+		if a.cfg.Spectrum && a.spec.visible && a.capture != nil {
+			return fastTick
+		}
+		if a.lyr.visible {
+			if !a.karaokeNextAt.IsZero() {
+				d := a.karaokeNextAt.Sub(now)
+				if d < minWakeGap {
+					d = minWakeGap
+				}
+				if d < staticTick {
+					return d
+				}
+			}
+			return staticTick
+		}
 	}
 	return slowTick
 }
@@ -1626,7 +1887,9 @@ func (a *app) tickInterval() time.Duration {
 // only when the interval changes, so entering/leaving fast animation is
 // immediate without busy-looping.
 func (a *app) refreshTickGap() {
-	want := int64(a.tickInterval())
+	now := time.Now()
+	a.scheduleLyricWake(now)
+	want := int64(a.tickIntervalAt(now))
 	if a.tickGap.Swap(want) == want {
 		return
 	}
@@ -1705,9 +1968,9 @@ func readMessagesLimit(r io.Reader, limit int, deliver func(protocol.Message) bo
 		if oversized {
 			log.Printf("protocol: message longer than %d bytes skipped", limit)
 		} else {
-			line := strings.TrimSpace(string(buf))
-			if line != "" {
-				m, perr := protocol.Parse([]byte(line))
+			line := bytes.TrimSpace(buf)
+			if len(line) != 0 {
+				m, perr := protocol.Parse(line)
 				if perr != nil {
 					if !errors.Is(perr, protocol.ErrUnknownType) {
 						log.Printf("protocol: %v", perr)

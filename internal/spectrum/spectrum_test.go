@@ -3,6 +3,7 @@ package spectrum
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func TestFFTSine(t *testing.T) {
@@ -52,7 +53,7 @@ func TestAnalyzerOnesAndSilence(t *testing.T) {
 	if peak < 0.4 {
 		t.Fatalf("peak too low: %v (%+v)", peak, bands)
 	}
-	if bands[31] > 0.2 || bands[0] > peak*0.5 {
+	if bands[Bands-1] > 0.2 || bands[0] > peak*0.5 {
 		t.Fatalf("energy spread wrong: peak band %d, bands %+v", idx, bands)
 	}
 	// Silence decays and eventually reaches zero.
@@ -120,5 +121,24 @@ func TestLatest(t *testing.T) {
 	l.Clear()
 	if l.Load()[1] != 0 {
 		t.Fatal("Clear")
+	}
+}
+
+func TestBandCountIs24(t *testing.T) {
+	if Bands != 24 {
+		t.Fatalf("Bands = %d, want 24", Bands)
+	}
+	a := NewAnalyzer(48000)
+	if got := len(a.Analyze()); got != 24 {
+		t.Fatalf("Analyzer bands = %d, want 24", got)
+	}
+	var l Latest
+	l.Store(make([]float32, Bands))
+	if got := len(l.Load()); got != 24 {
+		t.Fatalf("Latest bands = %d, want 24", got)
+	}
+	h := NewHighlighter(1)
+	if got := len(h.Update(20*time.Millisecond, make([]float32, Bands))); got != 24 {
+		t.Fatalf("Highlighter levels = %d, want 24", got)
 	}
 }

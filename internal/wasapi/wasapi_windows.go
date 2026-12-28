@@ -111,10 +111,10 @@ func (c *Capture) Err() error {
 	return c.err
 }
 
-// Bands returns a copy of the current 32 bar heights.
+// Bands returns a copy of the current bar heights.
 func (c *Capture) Bands() []float32 { return c.latest.Load() }
 
-// BandsInto copies the current 32 bar heights into dst without allocating.
+// BandsInto copies the current bar heights into dst without allocating.
 func (c *Capture) BandsInto(dst []float32) { c.latest.LoadInto(dst) }
 
 // Done closes when the capture loop has exited.
@@ -256,7 +256,9 @@ func coInitialize() error {
 }
 
 // pump drains all packets currently queued in the capture client. It reuses
-// scratch for decoding and reports whether it saw any frames.
+// scratch for decoding and reports whether it saw any non-silent audio frames;
+// silent packets still advance the analyzer's ring so a paused/silent passage
+// can decay, but a fully silent passage does no FFT once it has decayed.
 func pump(captureClient uintptr, f Format, analyzer *spectrum.Analyzer, scratch *[]float32) (bool, error) {
 	got := false
 	for {
@@ -276,10 +278,10 @@ func pump(captureClient uintptr, f Format, analyzer *spectrum.Analyzer, scratch 
 			return got, err
 		}
 		if frames > 0 {
-			got = true
 			if flags&bufferSilent != 0 || data == 0 {
 				analyzer.PushSilence(int(frames))
 			} else {
+				got = true
 				raw := unsafe.Slice((*byte)(ptrFromUintptr(data)), int(frames)*f.BlockAlign)
 				*scratch = DecodeToMonoInto((*scratch)[:0], raw, f)
 				analyzer.Push(*scratch)
