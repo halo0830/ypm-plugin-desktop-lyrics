@@ -51,13 +51,14 @@
 
 ### 兼容性与升级
 
-- 支持 **YesPlayMusic 3.2.0+** 与 **Windows 10/11 x64**；不提供 ARM64 版本。
+- 支持 **YesPlayMusic 3.2.0+** 与 **Windows 10/11 x64**；**没有官方 Linux、macOS、ARM64 构建或发布包**。需要这些平台的用户可以自行获取源代码并借助 AI 构建；官方不保证可编译/可运行，也不提供支持。
 - 从任意 0.7.x 旧版本升级：安装 1.0.0 的 zip 后完全退出并重启 YesPlayMusic，旧进程会被新 exe 替换；位置/宽度/高度自动沿用，无需重置。
 - 旧 0.1.x 的 `size`（小/中/大）映射为 20/28/36；旧 0.3.0 的 `spectrumWidth` 设置已移除并忽略。
 
 ### 发布
 
 - 安装包：`ypm-plugin-desktop-lyrics-1.0.0.zip`（Windows x64）；包含 `README.md`、`CHANGELOG.md` 与 `LICENSE`。
+- 平台范围：官方只构建/发布 Windows x64，**不提供 Linux、macOS、ARM64 构建**；有需要的用户可自行借助 AI 构建源码（非官方支持范围）。
 - 本版本是正式稳定版；Release 页面标记为最新版本并附带资产校验和。
 
 ## 0.7.x 内部迭代（未单独发布）
