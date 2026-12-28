@@ -210,9 +210,9 @@ func (c *Capture) loop(ready chan<- error) {
 	defer c.latest.Clear()
 
 	analyzer := spectrum.NewAnalyzer(format.SampleRate)
-	// The overlay paints at about 30 fps, so analyzing at the same cadence
+	// The overlay samples the spectrum at 10–20 fps, so analyzing at 20 Hz
 	// avoids FFT work nobody displays. Smoothing uses the real elapsed time.
-	ticker := time.NewTicker(30 * time.Millisecond)
+	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	var scratch []float32
 	lastAnalyze := time.Now()

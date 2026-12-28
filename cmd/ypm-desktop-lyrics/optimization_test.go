@@ -58,15 +58,31 @@ func TestPlainLineTimingCap(t *testing.T) {
 	if len(m) == 0 || len(s) == 0 {
 		t.Fatalf("missing timings: main=%d sub=%d", len(m), len(s))
 	}
-	if m[0].Start != 0 || m[len(m)-1].End != 1500 {
-		t.Fatalf("plain main end = %d, want 1500", m[len(m)-1].End)
+	if m[0].Start != 0 || m[len(m)-1].End != 10000 {
+		t.Fatalf("plain main end = %d, want 10000", m[len(m)-1].End)
 	}
-	if s[len(s)-1].End != 1500 {
-		t.Fatalf("plain translation end = %d, want 1500 (same as original)", s[len(s)-1].End)
+	if s[len(s)-1].End != 10000 {
+		t.Fatalf("plain translation end = %d, want 10000 (same as original)", s[len(s)-1].End)
 	}
 	a.mainTiming, a.subTiming = m, s
-	if !a.karaokeAnimatingAt(1499) || a.karaokeAnimatingAt(1500) || a.karaokeAnimatingAt(3000) {
+	if !a.karaokeAnimatingAt(3000) || !a.karaokeAnimatingAt(9999) || a.karaokeAnimatingAt(10000) {
 		t.Fatal("plain sweep should become static at the capped end")
+	}
+
+	// Ordinary lines (span <= 10s) keep their whole span; they must not finish
+	// ahead of the singer. This is the regression that made karaoke feel early.
+	a.lyricsGen++
+	ordinary := lyrics.Line{Start: 0, End: 4000, Text: "第一行歌词", Translation: "ordinary line"}
+	mOrd, sOrd := a.karaokeTimingsFor(1, ordinary, "both")
+	if len(mOrd) == 0 || mOrd[len(mOrd)-1].End != 4000 {
+		t.Fatalf("ordinary main ended early: %+v", mOrd)
+	}
+	if len(sOrd) == 0 || sOrd[len(sOrd)-1].End != 4000 {
+		t.Fatalf("ordinary translation ended early: %+v", sOrd)
+	}
+	a.mainTiming, a.subTiming = mOrd, sOrd
+	if !a.karaokeAnimatingAt(3000) || a.karaokeAnimatingAt(4000) {
+		t.Fatal("ordinary 4s line should stay animated until its own end")
 	}
 
 	// Valid word timings are never shortened, and the translation keeps their span.
@@ -90,8 +106,8 @@ func TestPlainLineTimingCap(t *testing.T) {
 		Words: []protocol.Word{{Start: 0, End: 5000, Text: "不匹配"}},
 	}
 	m3, _ := a.karaokeTimingsFor(0, bad, "original")
-	if len(m3) == 0 || m3[len(m3)-1].End != 1500 {
-		t.Fatalf("mismatched words fallback end = %+v, want 1500", m3)
+	if len(m3) == 0 || m3[len(m3)-1].End != 10000 {
+		t.Fatalf("mismatched words fallback end = %+v, want 10000", m3)
 	}
 
 	// Short plain lines keep their original end.
@@ -103,7 +119,7 @@ func TestPlainLineTimingCap(t *testing.T) {
 	}
 }
 
-func TestCappedPlainLineGoesStaticUntilNextLine(t *testing.T) {
+func TestLongPlainLineCapsAndGoesStaticUntilNextLine(t *testing.T) {
 	now := time.UnixMilli(3_000_000)
 	a := schedulingApp(now)
 	a.cfg = protocol.Config{Karaoke: true, Translation: "both", Lang: "zh-CN"}.Normalize()
@@ -112,13 +128,13 @@ func TestCappedPlainLineGoesStaticUntilNextLine(t *testing.T) {
 		{Start: 20000, End: 22000, Text: "第二行歌词"},
 	}}
 	a.mainTiming, a.subTiming = a.karaokeTimingsFor(0, a.lyrics.Lines[0], "both")
-	a.anchor.Position = 2000
+	a.anchor.Position = 12000
 	a.anchor.At = now.UnixMilli()
-	if a.karaokeAnimatingAt(2000) {
-		t.Fatal("plain sweep should have finished before the instrumental gap")
+	if a.karaokeAnimatingAt(12000) {
+		t.Fatal("long plain sweep should have finished before the remaining gap")
 	}
 	a.scheduleLyricWake(now)
-	if want := now.Add(18 * time.Second); !a.karaokeNextAt.Equal(want) {
+	if want := now.Add(8 * time.Second); !a.karaokeNextAt.Equal(want) {
 		t.Fatalf("next line wake = %v, want %v", a.karaokeNextAt, want)
 	}
 	if got := a.tickIntervalAt(now); got != staticTick {
@@ -127,7 +143,7 @@ func TestCappedPlainLineGoesStaticUntilNextLine(t *testing.T) {
 	if a.karaokeRenderDue(now) {
 		t.Fatal("capped plain line should not render during the gap")
 	}
-	if !a.karaokeRenderDue(now.Add(18 * time.Second)) {
+	if !a.karaokeRenderDue(now.Add(8 * time.Second)) {
 		t.Fatal("next line start should still wake and render")
 	}
 }
@@ -166,8 +182,8 @@ func TestTickIntervalSelection(t *testing.T) {
 		t.Fatalf("karaoke off static interval = %v, want %v", got, staticTick)
 	}
 	a.capture = &wasapi.Capture{}
-	if got := a.tickIntervalAt(now); got != fastTick {
-		t.Fatalf("live spectrum interval = %v, want %v", got, fastTick)
+	if got := a.tickIntervalAt(now); got != specTick {
+		t.Fatalf("live spectrum interval = %v, want %v", got, specTick)
 	}
 	a.spec.visible = false
 	if got := a.tickIntervalAt(now); got != staticTick {
@@ -186,6 +202,71 @@ func TestTickIntervalSelection(t *testing.T) {
 	a.karaokeNextAt = now.Add(-time.Second)
 	if got := a.tickIntervalAt(now); got != minWakeGap {
 		t.Fatalf("overdue rune interval = %v, want %v", got, minWakeGap)
+	}
+}
+
+func TestFrameSlotsStaggerLyricsAndSpectrum(t *testing.T) {
+	lyricCount, specCount := 0, 0
+	for phase := uint8(0); phase < 4; phase++ {
+		lyric, spec := frameSlots(phase, true)
+		if lyric && spec {
+			t.Fatalf("phase %d allows both windows in one tick", phase)
+		}
+		if lyric != (phase != 0) || spec != (phase == 0) {
+			t.Fatalf("phase %d slots = lyric:%v spectrum:%v", phase, lyric, spec)
+		}
+		if lyric {
+			lyricCount++
+		}
+		if spec {
+			specCount++
+		}
+	}
+	if lyricCount != 3 || specCount != 1 {
+		t.Fatalf("four-tick cycle = %d lyric, %d spectrum; want 3, 1", lyricCount, specCount)
+	}
+	for phase := uint8(0); phase < 4; phase++ {
+		if lyric, spec := frameSlots(phase, false); !lyric || !spec {
+			t.Fatalf("single-window phase %d slots = lyric:%v spectrum:%v, want both allowed", phase, lyric, spec)
+		}
+	}
+}
+
+func TestDualWindowTickIntervalAndFinalFrame(t *testing.T) {
+	now := time.UnixMilli(2_000_000)
+	a := schedulingApp(now)
+	a.cfg.Spectrum = true
+	a.mainTiming = []lyrics.RuneTiming{{Start: 0, End: 1000}}
+	a.anchor.Position = 100
+	a.anchor.At = now.UnixMilli()
+	a.capture = &wasapi.Capture{}
+	if got := a.tickIntervalAt(now); got != dualTick {
+		t.Fatalf("dual animation interval = %v, want %v", got, dualTick)
+	}
+	a.spec.visible = false
+	if got := a.tickIntervalAt(now); got != fastTick {
+		t.Fatalf("lyrics-only interval = %v, want %v", got, fastTick)
+	}
+	a.spec.visible = true
+	a.cfg.Spectrum = false
+	if got := a.tickIntervalAt(now); got != fastTick {
+		t.Fatalf("spectrum-off interval = %v, want %v", got, fastTick)
+	}
+
+	// The last painted frame was still animating; the sweep now ends. A final
+	// frame is due and must stay due even when a scheduling slot withholds it.
+	a.cfg.Spectrum = true
+	a.mainTiming = []lyrics.RuneTiming{{Start: 0, End: 100}}
+	a.anchor.Position = 100
+	a.karaokeWasActive = true
+	if !a.karaokeRenderDue(now) {
+		t.Fatal("final frame after a sweep should be due")
+	}
+	if lyric, _ := frameSlots(0, true); lyric {
+		t.Fatal("phase 0 should withhold the lyrics repaint")
+	}
+	if !a.karaokeRenderDue(now.Add(dualTick)) || !a.karaokeWasActive {
+		t.Fatal("withholding a frame must not lose the pending final repaint")
 	}
 }
 
@@ -412,15 +493,18 @@ func TestSpectrumQuantization(t *testing.T) {
 	if got := spectrumBarValue(0.4, 2, 1); got != 0.4 {
 		t.Fatalf("fallback bar value = %v, want 0.4", got)
 	}
-	// Highlights snap to 1/64 steps and clamp to [0, 1].
+	// Highlights snap to 1/32 steps and clamp to [0, 1].
 	if got := spectrumHighlightValue(0.007); got != 0 {
 		t.Fatalf("tiny highlight = %v, want 0", got)
 	}
 	if got := spectrumHighlightValue(0.505); got != 0.5 {
 		t.Fatalf("highlight 0.505 = %v, want 0.5", got)
 	}
-	if got := spectrumHighlightValue(0.509); got != 0.515625 {
-		t.Fatalf("highlight 0.509 = %v, want 0.515625", got)
+	if got := spectrumHighlightValue(0.509); got != 0.5 {
+		t.Fatalf("highlight 0.509 = %v, want 0.5", got)
+	}
+	if got := spectrumHighlightValue(0.52); got != 0.53125 {
+		t.Fatalf("highlight 0.52 = %v, want 0.53125", got)
 	}
 	if got := spectrumHighlightValue(1.5); got != 1 {
 		t.Fatalf("highlight clamp = %v, want 1", got)

@@ -10,7 +10,7 @@ import (
 
 const (
 	FFTSize = 1024
-	Bands   = 24
+	Bands   = 18
 	FMin    = 60.0
 	FMax    = 14000.0
 	floorDB = -70.0
@@ -23,7 +23,7 @@ const defaultFrame = 10 * time.Millisecond
 
 // attackTau and releaseTau are the continuous-time constants matching one
 // defaultFrame step of Attack/Release. They let AnalyzeAfter keep the same
-// visual response when capture analyzes at 30 ms instead of 10 ms.
+// visual response when capture analyzes at 50 ms instead of 10 ms.
 var (
 	attackTau  = -defaultFrame.Seconds() / math.Log(1-Attack)
 	releaseTau = -defaultFrame.Seconds() / math.Log(1-Release)

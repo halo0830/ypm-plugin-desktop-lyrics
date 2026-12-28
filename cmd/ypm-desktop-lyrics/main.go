@@ -37,6 +37,8 @@ const (
 	windowTitle   = "YPM Desktop Lyrics Overlay"
 	spectrumTitle = "YPM Desktop Spectrum Overlay"
 	fastTick      = 33 * time.Millisecond
+	dualTick      = 25 * time.Millisecond
+	specTick      = 50 * time.Millisecond
 	slowTick      = 200 * time.Millisecond
 	staticTick    = 800 * time.Millisecond
 	minWakeGap    = 10 * time.Millisecond
@@ -166,6 +168,9 @@ type app struct {
 
 	lastRaise  time.Time
 	lastRender time.Time
+	// framePhase cycles through the four dual-window animation slots while both
+	// the karaoke sweep and the spectrum are animating.
+	framePhase uint8
 
 	// Spectrum capture and the latest bars copied for painting.
 	capture          *wasapi.Capture
@@ -354,7 +359,7 @@ func bandsEqual(a, b []float32) bool {
 	return true
 }
 
-const highlightQuantSteps = 64
+const highlightQuantSteps = 32
 
 // spectrumBarValue snaps a normalized bar height to whole device pixels so
 // changes smaller than a pixel do not cause a full-window repaint. contentH is
@@ -387,7 +392,7 @@ func spectrumBarValue(v, contentH, scale float32) float32 {
 	return out
 }
 
-// spectrumHighlightValue snaps the highlight level to 1/64 steps. Alpha changes
+// spectrumHighlightValue snaps the highlight level to 1/32 steps. Alpha changes
 // below that are imperceptible but would otherwise repaint every fade frame.
 func spectrumHighlightValue(h float32) float32 {
 	if h < 0 || math.IsNaN(float64(h)) {
@@ -1776,6 +1781,19 @@ func (a *app) keepTop() {
 	}
 }
 
+// frameSlots decides which windows may repaint on this tick. When both the
+// karaoke sweep and the spectrum are animating, a four-tick cycle gives three
+// ticks to the lyrics and one to the spectrum, never both in the same tick:
+// repainting both windows in one frame is much more expensive than either
+// alone. Otherwise both windows are allowed and keep their own change checks.
+func frameSlots(phase uint8, both bool) (lyric, spectrumAllowed bool) {
+	if !both {
+		return true, true
+	}
+	p := phase & 3
+	return p != 0, p == 0
+}
+
 func (a *app) tick() {
 	if !a.lyr.visible {
 		a.updateCapture()
@@ -1787,10 +1805,16 @@ func (a *app) tick() {
 		a.keepTop()
 		a.lastRaise = now
 	}
-	if a.karaokeRenderDue(now) {
+	both := a.anchor.Playing && a.lyr.visible && a.karaokeAnimatingAt(a.anchor.PositionAt(now.UnixMilli())) &&
+		a.cfg.Spectrum && a.spec.visible && a.capture != nil
+	lyricSlot, spectrumSlot := frameSlots(a.framePhase, both)
+	if both {
+		a.framePhase = (a.framePhase + 1) & 3
+	}
+	if a.karaokeRenderDue(now) && lyricSlot {
 		a.render()
 	}
-	if a.cfg.Spectrum && a.spec.visible && a.capture != nil {
+	if a.cfg.Spectrum && a.spec.visible && a.capture != nil && spectrumSlot {
 		a.capture.BandsInto(a.bands)
 		dt := time.Duration(0)
 		if !a.lastSpecTick.IsZero() {
@@ -1862,10 +1886,13 @@ func (a *app) tickIntervalAt(now time.Time) time.Duration {
 	if a.anchor.Playing {
 		pos := a.anchor.PositionAt(now.UnixMilli())
 		if a.lyr.visible && a.karaokeAnimatingAt(pos) {
+			if a.cfg.Spectrum && a.spec.visible && a.capture != nil {
+				return dualTick
+			}
 			return fastTick
 		}
 		if a.cfg.Spectrum && a.spec.visible && a.capture != nil {
-			return fastTick
+			return specTick
 		}
 		if a.lyr.visible {
 			if !a.karaokeNextAt.IsZero() {
@@ -2016,6 +2043,9 @@ func (a *app) readStdin(r io.Reader) {
 
 func main() {
 	log.SetFlags(0)
+	if err := requestEfficiencyMode(); err != nil {
+		log.Printf("efficiency mode: %v", err)
+	}
 	dataDir := flag.String("data-dir", "", "directory where overlay.json and spectrum.json keep each window's position, width and height")
 	flag.Parse()
 	if *dataDir == "" {

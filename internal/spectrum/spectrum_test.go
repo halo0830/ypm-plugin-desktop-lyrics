@@ -124,21 +124,21 @@ func TestLatest(t *testing.T) {
 	}
 }
 
-func TestBandCountIs24(t *testing.T) {
-	if Bands != 24 {
-		t.Fatalf("Bands = %d, want 24", Bands)
+func TestBandCountIs18(t *testing.T) {
+	if Bands != 18 {
+		t.Fatalf("Bands = %d, want 18", Bands)
 	}
 	a := NewAnalyzer(48000)
-	if got := len(a.Analyze()); got != 24 {
-		t.Fatalf("Analyzer bands = %d, want 24", got)
+	if got := len(a.Analyze()); got != 18 {
+		t.Fatalf("Analyzer bands = %d, want 18", got)
 	}
 	var l Latest
 	l.Store(make([]float32, Bands))
-	if got := len(l.Load()); got != 24 {
-		t.Fatalf("Latest bands = %d, want 24", got)
+	if got := len(l.Load()); got != 18 {
+		t.Fatalf("Latest bands = %d, want 18", got)
 	}
 	h := NewHighlighter(1)
-	if got := len(h.Update(20*time.Millisecond, make([]float32, Bands))); got != 24 {
-		t.Fatalf("Highlighter levels = %d, want 24", got)
+	if got := len(h.Update(20*time.Millisecond, make([]float32, Bands))); got != 18 {
+		t.Fatalf("Highlighter levels = %d, want 18", got)
 	}
 }

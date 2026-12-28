@@ -1,7 +1,7 @@
 {
   "id": "ypm.desktop-lyrics",
   "name": "桌面歌词",
-  "version": "0.7.5",
+  "version": "1.0.0",
   "author": "YPM plugin",
   "description": "透明背景的桌面歌词悬浮窗：原文与译文水平同排、同字号且都有逐字高光；频谱是独立悬浮窗，播放时随机 2–5 条频谱高光；支持上下左右拖动调宽高、淡入淡出、字号 18–36、字体/频谱颜色设置；仅支持 Windows x64。",
   "minAppVersion": "3.2.0",

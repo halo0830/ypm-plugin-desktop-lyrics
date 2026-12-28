@@ -130,31 +130,21 @@ func KaraokeTimings(text string, words []protocol.Word, start, end int64) []Rune
 	return nil
 }
 
-const (
-	plainSweepPerRuneMS int64 = 300
-	plainSweepMinMS     int64 = 1000
-	plainSweepMaxMS     int64 = 6000
-)
+const plainSweepMaxMS int64 = 10000
 
 // PlainSweepEnd bounds the uniform sweep of a line that has no usable word
-// timings. Long instrumental gaps after a plain LRC line would otherwise keep
-// the line sweeping (and the UI animating) for the whole gap. The estimate is
-// 300 ms per rune, clamped to 1–6 seconds; shorts spans are never lengthened.
+// timings. A line spanning at most 10 seconds keeps its whole span so the
+// highlight stays in step with ordinary lyrics. Only clearly long spans —
+// usually a long instrumental gap or a single pure-music line — are capped at
+// 10 seconds; after that the lyrics go static instead of sweeping the gap.
 func PlainSweepEnd(text string, start, end int64) int64 {
 	if end <= start || text == "" {
 		return end
 	}
-	estimated := int64(len([]rune(text))) * plainSweepPerRuneMS
-	if estimated < plainSweepMinMS {
-		estimated = plainSweepMinMS
+	if end-start <= plainSweepMaxMS {
+		return end
 	}
-	if estimated > plainSweepMaxMS {
-		estimated = plainSweepMaxMS
-	}
-	if end-start > estimated {
-		return start + estimated
-	}
-	return end
+	return start + plainSweepMaxMS
 }
 
 func trimRuneRange(r []rune) (int, int) {

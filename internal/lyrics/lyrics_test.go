@@ -93,12 +93,11 @@ func TestPlainSweepEnd(t *testing.T) {
 		start, end int64
 		want       int64
 	}{
-		{"five runes capped", "第一行歌词", 0, 20000, 1500},
-		{"start offset", "第一行歌词", 1000, 20000, 2500},
-		{"one rune minimum", "哦", 0, 20000, 1000},
-		{"long line maximum", "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十", 0, 30000, 6000},
-		{"short span unchanged", "第一行歌词", 1000, 1800, 1800},
-		{"exact cap unchanged", "第一行歌词", 1000, 2500, 2500},
+		{"ordinary line unchanged", "第一行歌词", 0, 4000, 4000},
+		{"ten seconds unchanged", "第一行歌词", 0, 10000, 10000},
+		{"long span capped", "第一行歌词", 0, 20000, 10000},
+		{"start offset", "第一行歌词", 1000, 20000, 11000},
+		{"long line capped", "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十", 0, 30000, 10000},
 		{"no interval", "第一行歌词", 5000, 5000, 5000},
 		{"reversed interval", "第一行歌词", 5000, 4000, 4000},
 		{"empty text", "", 0, 20000, 20000},
@@ -109,7 +108,7 @@ func TestPlainSweepEnd(t *testing.T) {
 	}
 	// The capped end feeds the existing uniform timing generator unchanged.
 	timings := KaraokeTimings("第一行歌词", nil, 0, PlainSweepEnd("第一行歌词", 0, 20000))
-	if len(timings) != 5 || timings[0].Start != 0 || timings[len(timings)-1].End != 1500 {
+	if len(timings) != 5 || timings[0].Start != 0 || timings[len(timings)-1].End != 10000 {
 		t.Fatalf("capped timings = %+v", timings)
 	}
 }

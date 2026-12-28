@@ -6,7 +6,9 @@ $env:GOFLAGS = '-mod=mod'
 $env:CGO_ENABLED = '0'
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
-& $go build -trimpath -ldflags '-s -w' -o (Join-Path $root 'bin\windows-x64\ypm-desktop-lyrics.exe') ./cmd/ypm-desktop-lyrics
+# Ship build: this app only uses MyGo's native UI, so leave out the inspector,
+# the ffi downloader and WebView2 support. production=1 marks it as a release.
+& $go build -trimpath -buildvcs=false -tags 'mygo_noinspector,mygo_nodownload,mygo_nowebview' -ldflags '-s -w -buildid= -X github.com/egoist/mygo.production=1' -o (Join-Path $root 'bin\windows-x64\ypm-desktop-lyrics.exe') ./cmd/ypm-desktop-lyrics
 Remove-Item Env:GOARCH, Env:GOOS
 $version = (Get-Content (Join-Path $root 'plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
 $dist = Join-Path $root 'dist'
@@ -14,7 +16,7 @@ New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $stage = Join-Path $dist 'stage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-foreach ($name in @('plugin.json', 'index.js', 'icon.png', 'README.md', 'LICENSE')) {
+foreach ($name in @('plugin.json', 'index.js', 'icon.png', 'README.md', 'CHANGELOG.md', 'LICENSE')) {
   Copy-Item (Join-Path $root $name) (Join-Path $stage $name)
 }
 Copy-Item (Join-Path $root 'locales') (Join-Path $stage 'locales') -Recurse
