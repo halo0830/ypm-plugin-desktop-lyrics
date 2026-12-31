@@ -17,6 +17,10 @@ var (
 	procGetWindowThreadProcessID = user32.NewProc("GetWindowThreadProcessId")
 	procSetWindowPos             = user32.NewProc("SetWindowPos")
 	procIsWindow                 = user32.NewProc("IsWindow")
+	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
+	procIsIconic                 = user32.NewProc("IsIconic")
+	procGetCursorPos             = user32.NewProc("GetCursorPos")
+	procGetWindowRect            = user32.NewProc("GetWindowRect")
 )
 
 const (
@@ -55,6 +59,30 @@ func IsWindow(h uintptr) bool {
 	}
 	r, _, _ := procIsWindow.Call(h)
 	return r != 0
+}
+
+// CursorInside tells whether the cursor is over the window h while it shows.
+// It needs no mouse messages, so it also works for a click-through window, and
+// may be called from any goroutine.
+func CursorInside(h uintptr) bool {
+	if h == 0 {
+		return false
+	}
+	if r, _, _ := procIsWindowVisible.Call(h); r == 0 {
+		return false
+	}
+	if r, _, _ := procIsIconic.Call(h); r != 0 {
+		return false
+	}
+	var pt struct{ X, Y int32 }
+	var rc struct{ Left, Top, Right, Bottom int32 }
+	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
+		return false
+	}
+	if r, _, _ := procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&rc))); r == 0 {
+		return false
+	}
+	return pt.X >= rc.Left && pt.X < rc.Right && pt.Y >= rc.Top && pt.Y < rc.Bottom
 }
 
 // RaiseTopmost puts the window at the top of the topmost band without
