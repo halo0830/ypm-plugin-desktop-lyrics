@@ -473,7 +473,9 @@ func (a *app) initialSpecPosition(w, h int) position.Point {
 }
 
 func (a *app) saveWindow(w *overlayWindow) {
-	if w.win == nil {
+	// Windows parks a minimized window at (-32000, -32000). Saving that would
+	// bring the window back with only its corner on the screen.
+	if w.win == nil || w.win.IsMinimized() {
 		return
 	}
 	x, y := w.win.Position()
@@ -1947,7 +1949,7 @@ func (a *app) tickLoop() {
 
 func (a *app) clampToDisplays() {
 	for _, w := range []*overlayWindow{a.lyr, a.spec} {
-		if w.win == nil {
+		if w.win == nil || w.win.IsMinimized() {
 			continue
 		}
 		x, y := w.win.Position()
