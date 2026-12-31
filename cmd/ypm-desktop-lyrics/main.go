@@ -115,6 +115,13 @@ type overlayWindow struct {
 	canvasEl ui.Element
 
 	saveTimer *time.Timer
+
+	// watchHover tells hoverLoop to look for the cursor; unlockShown is
+	// whether the unlock button shows over the locked window, and hasRegion
+	// whether the native window has an input region to take back.
+	watchHover  atomic.Bool
+	unlockShown *ui.Signal[bool]
+	hasRegion   bool
 }
 
 func (w *overlayWindow) clampWidth(n int) int { return w.store.ClampWidth(n) }
@@ -138,6 +145,9 @@ type app struct {
 	subTiming  []lyrics.RuneTiming
 	layoutSig  *ui.Signal[int]
 	locked     *ui.Signal[bool]
+
+	// The "unlock" setting as the plugin last sent it (see hostLocked).
+	lockKnown, lockSetting bool
 
 	// Cached TextLayouts for the lyrics canvas.
 	cacheValid             bool
@@ -206,8 +216,9 @@ type app struct {
 	specHiR, specHiG, specHiB uint8
 }
 
-// resizeDrag is one press-drag-release on a side grip. side is "left" or
-// "right"; dragging left keeps the right edge fixed and moves the left edge.
+// resizeDrag is one press-drag-release on a grip. side is an edge ("left",
+// "right", "top", "bottom") or a corner ("top-left" and so on); the opposite
+// edges stay fixed.
 type resizeDrag struct {
 	side                       string
 	startWidth, startX         int
@@ -226,6 +237,8 @@ func newApp(dataDir string) *app {
 			width:   position.DefaultWidth,
 			height:  heightFor(cfg),
 			opacity: 1,
+
+			unlockShown: ui.NewSignal(false),
 		},
 		spec: &overlayWindow{
 			role:    "spectrum",
@@ -234,6 +247,8 @@ func newApp(dataDir string) *app {
 			width:   position.DefaultSpectrumWidth,
 			height:  spectrumWindowH,
 			opacity: 1,
+
+			unlockShown: ui.NewSignal(false),
 		},
 		cfg:         cfg,
 		layoutSig:   ui.NewSignal(0),
@@ -245,6 +260,9 @@ func newApp(dataDir string) *app {
 		tickWake:    make(chan struct{}, 1),
 	}
 	a.tickGap.Store(int64(slowTick))
+	for _, w := range []*overlayWindow{a.lyr, a.spec} {
+		w.watchHover.Store(cfg.Locked)
+	}
 	a.refreshPalette()
 	return a
 }
@@ -287,16 +305,6 @@ func clampSpectrumHeight(h int) int {
 		return maxSpectrumH
 	}
 	return h
-}
-
-// resizedBottomHeight / resizedTopHeight apply a vertical drag: bottom grows
-// downward with the top fixed; top grows upward with the bottom fixed.
-func resizedBottomHeight(startHeight int, dy float64, clamp func(int) int) int {
-	return clamp(startHeight + int(math.Round(dy)))
-}
-
-func resizedTopHeight(startHeight int, dy float64, clamp func(int) int) int {
-	return clamp(startHeight - int(math.Round(dy)))
 }
 
 func rgba(hex string, alpha float32) s.Color {
@@ -504,23 +512,7 @@ func (a *app) loadSaved() {
 	}
 }
 
-// ---- width geometry and width badges ----
-
-func resizedWidth(startWidth int, dx float64) int {
-	return position.ClampWidth(startWidth + int(math.Round(dx)))
-}
-
-func resizedLeft(startWidth int, dx float64) int {
-	return position.ClampWidth(startWidth - int(math.Round(dx)))
-}
-
-func resizedSpectrumWidth(startWidth int, dx float64) int {
-	return position.ClampSpectrumWidth(startWidth + int(math.Round(dx)))
-}
-
-func resizedSpectrumLeft(startWidth int, dx float64) int {
-	return position.ClampSpectrumWidth(startWidth - int(math.Round(dx)))
-}
+// ---- resizing and size badges ----
 
 func (a *app) repaintWindow(w *overlayWindow) {
 	if !w.elsReady {
@@ -612,80 +604,27 @@ func (a *app) onResizePointer(w *overlayWindow, side string, ev ui.PointerEvent)
 			startScreenX: screenX,
 			startScreenY: screenY,
 		}
-		mode := badgeWidth
-		if side == "top" || side == "bottom" {
-			mode = badgeHeight
-		}
-		a.showBadge(w, true, mode)
+		a.showBadge(w, true, resizeBadge(side))
 	case ui.PointerMove:
 		if w.resize == nil {
 			return
 		}
-		d := w.resize
-		if side == "top" || side == "bottom" {
-			dy := screenY - d.startScreenY
-			var newH int
-			if w.role == "spectrum" {
-				if side == "top" {
-					newH = resizedTopHeight(d.startHeight, dy, clampSpectrumHeight)
-				} else {
-					newH = resizedBottomHeight(d.startHeight, dy, clampSpectrumHeight)
-				}
-			} else {
-				clamp := func(n int) int { return clampLyricsHeight(n, a.cfg) }
-				if side == "top" {
-					newH = resizedTopHeight(d.startHeight, dy, clamp)
-				} else {
-					newH = resizedBottomHeight(d.startHeight, dy, clamp)
-				}
-			}
-			newY := y
-			if side == "top" {
-				newY = d.startY + (d.startHeight - newH)
-			}
-			if newH != w.height || newY != y {
-				w.height = newH
-				w.hasCustomHeight = true
-				w.win.SetSize(w.width, newH)
-				if newY != y {
-					w.win.SetPosition(x, newY)
-				}
-				a.layoutSig.Set(a.layoutSig.Get() + 1)
-				a.repaintWindow(w)
-				a.showBadge(w, true, badgeHeight)
-			}
+		clampH := clampSpectrumHeight
+		if w.role == "lyrics" {
+			clampH = func(n int) int { return clampLyricsHeight(n, a.cfg) }
+		}
+		b := resizedBounds(w.resize, screenX-w.resize.startScreenX, screenY-w.resize.startScreenY, w.clampWidth, clampH)
+		if b == (position.Rect{X: x, Y: y, W: w.width, H: w.height}) {
 			return
 		}
-		dx := screenX - d.startScreenX
-		var newW int
-		if w.role == "spectrum" {
-			if side == "left" {
-				newW = resizedSpectrumLeft(d.startWidth, dx)
-			} else {
-				newW = resizedSpectrumWidth(d.startWidth, dx)
-			}
-		} else {
-			if side == "left" {
-				newW = resizedLeft(d.startWidth, dx)
-			} else {
-				newW = resizedWidth(d.startWidth, dx)
-			}
+		if b.H != w.height {
+			w.hasCustomHeight = true
 		}
-		newW = w.clampWidth(newW)
-		newX := x
-		if side == "left" {
-			newX = d.startX + (d.startWidth - newW)
-		}
-		if newW != w.width || newX != x {
-			w.width = newW
-			w.win.SetSize(newW, w.height)
-			if newX != x {
-				w.win.SetPosition(newX, y)
-			}
-			a.layoutSig.Set(a.layoutSig.Get() + 1)
-			a.repaintWindow(w)
-			a.showBadge(w, true, badgeWidth)
-		}
+		w.width, w.height = b.W, b.H
+		w.win.SetBounds(mygo.Rectangle{X: b.X, Y: b.Y, Width: b.W, Height: b.H})
+		a.layoutSig.Set(a.layoutSig.Get() + 1)
+		a.repaintWindow(w)
+		a.showBadge(w, true, resizeBadge(side))
 	case ui.PointerRelease, ui.PointerCancel:
 		if w.resize == nil {
 			return
@@ -1062,7 +1001,7 @@ func (a *app) drawWindowBadge(w *overlayWindow, p *ui.Painter, r ui.Rect) {
 	if !w.badgeOn || r.W <= 0 {
 		return
 	}
-	zh := strings.HasPrefix(strings.ToLower(a.cfg.Lang), "zh")
+	zh := a.zh()
 	maxTextW := max(r.W-20, 20)
 	shape := func(text string) *ui.TextLayout {
 		size := float32(12)
@@ -1119,8 +1058,8 @@ func (a *app) gripStyle(side string) s.Attr {
 	return s.Of(attrs...)
 }
 
-// hGripStyle is a top or bottom edge grip. It leaves the corner gripW to the
-// left/right grips so every corner resizes width rather than height.
+// hGripStyle is a top or bottom edge grip. The corners are grips of their own
+// (cornerStyle), over the ends of all four.
 func (a *app) hGripStyle(side string) s.Attr {
 	attrs := []s.Attr{s.Position(s.Absolute), s.Left(gripW), s.Right(gripW), s.Height(gripH), s.Cursor(s.CursorResizeNS), s.Align(s.Center), s.Justify(s.Center)}
 	if side == "top" {
@@ -1178,20 +1117,8 @@ func (a *app) lyricsView() {
 			return s.Of(s.Width(s.Fill), s.Height(s.Fill))
 		})).Draw(a.drawText)
 		w.canvasEl = canvas
-		ui.Show(func() bool { return !a.locked.Get() }, func() {
-			ui.Box().Style(a.gripStyle("left")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "left", ev) }).Children(func() {
-				ui.Box().Style(a.gripBar(w))
-			})
-			ui.Box().Style(a.gripStyle("right")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "right", ev) }).Children(func() {
-				ui.Box().Style(a.gripBar(w))
-			})
-			ui.Box().Style(a.hGripStyle("top")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "top", ev) }).Children(func() {
-				ui.Box().Style(a.heightGripBar(w))
-			})
-			ui.Box().Style(a.hGripStyle("bottom")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "bottom", ev) }).Children(func() {
-				ui.Box().Style(a.heightGripBar(w))
-			})
-		})
+		ui.Show(func() bool { return !a.locked.Get() }, func() { a.grips(w, a.gripBar) })
+		a.lockButton(w)
 	})
 	w.elsReady = true
 }
@@ -1216,20 +1143,8 @@ func (a *app) spectrumView() {
 			return s.Of(s.Width(s.Fill), s.Height(s.Fill))
 		})).Draw(a.drawSpectrum)
 		w.canvasEl = canvas
-		ui.Show(func() bool { return !a.locked.Get() }, func() {
-			ui.Box().Style(a.gripStyle("left")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "left", ev) }).Children(func() {
-				ui.Box().Style(a.spectrumGripBar(w))
-			})
-			ui.Box().Style(a.gripStyle("right")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "right", ev) }).Children(func() {
-				ui.Box().Style(a.spectrumGripBar(w))
-			})
-			ui.Box().Style(a.hGripStyle("top")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "top", ev) }).Children(func() {
-				ui.Box().Style(a.heightGripBar(w))
-			})
-			ui.Box().Style(a.hGripStyle("bottom")).OnHover(func(in bool) { a.onGripHover(w, in) }).OnPointerMove(func(x, y float32) { a.onGripMove(w) }).OnPointer(func(ev ui.PointerEvent) { a.onResizePointer(w, "bottom", ev) }).Children(func() {
-				ui.Box().Style(a.heightGripBar(w))
-			})
-		})
+		ui.Show(func() bool { return !a.locked.Get() }, func() { a.grips(w, a.spectrumGripBar) })
+		a.lockButton(w)
 	})
 	w.elsReady = true
 }
@@ -1237,7 +1152,7 @@ func (a *app) spectrumView() {
 // ---- text selection ----
 
 func (a *app) placeholder(kind string) string {
-	zh := strings.HasPrefix(strings.ToLower(a.cfg.Lang), "zh")
+	zh := a.zh()
 	switch kind {
 	case "loading":
 		if zh {
@@ -1499,9 +1414,10 @@ func (a *app) render() {
 	w := a.lyr
 	changed := cand.mainText != a.mainText || cand.subText != a.subText
 	switch {
-	case !a.cfg.Fade:
+	case !a.cfg.Fade || a.controlsShown(w):
 		w.linePending, w.lineOut = nil, false
 		a.setDisplayed(&cand)
+		a.fadeTo(w, 1, lineInDuration) // from a line that was fading out
 	case w.lineOut:
 		// Still fading the old line out: remember the newest line instead.
 		w.linePending = &cand
@@ -1703,10 +1619,11 @@ func (a *app) apply(m protocol.Message) {
 	switch m.Kind {
 	case "config":
 		old := a.cfg
+		locked := a.hostLocked(m.Config.Locked)
 		a.cfg = m.Config
+		a.cfg.Locked = locked
 		a.refreshPalette()
 		a.spectrumDrawn = false
-		a.locked.Set(a.cfg.Locked)
 		if !a.lyr.hasCustomHeight {
 			a.lyr.height = heightFor(a.cfg)
 		} else {
@@ -1714,22 +1631,16 @@ func (a *app) apply(m protocol.Message) {
 		}
 		a.spec.height = clampSpectrumHeight(a.spec.height)
 		for _, w := range []*overlayWindow{a.lyr, a.spec} {
-			if a.cfg.Locked && w.resize != nil {
-				w.resize = nil
-				a.saveWindow(w)
-			}
-			if a.cfg.Locked {
-				a.showBadge(w, false, "")
-			}
-			if old.Locked && !a.cfg.Locked {
-				// Show each window's current width and height as its grips appear.
-				a.showBadge(w, true, badgeBoth)
-				a.hideBadgeSoon(w)
-			}
 			if w.win != nil {
-				w.win.SetIgnoreMouseEvents(a.cfg.Locked)
 				w.win.SetSize(w.width, w.height)
 			}
+		}
+		if old.Locked != a.cfg.Locked {
+			a.lockChanged(old.Locked)
+		} else {
+			// The button's place depends on the window's size and the language.
+			a.applyMouse(a.lyr)
+			a.applyMouse(a.spec)
 		}
 		if !a.cfg.Fade {
 			a.finishFadesNow()
@@ -2101,7 +2012,8 @@ func main() {
 		})
 		for _, w := range []*overlayWindow{a.lyr, a.spec} {
 			w := w
-			w.win.SetIgnoreMouseEvents(a.cfg.Locked)
+			a.applyMouse(w)
+			go a.hoverLoop(w, w.win.NativeHandle())
 			w.win.OnMove(func() {
 				if w.saveTimer != nil {
 					w.saveTimer.Stop()

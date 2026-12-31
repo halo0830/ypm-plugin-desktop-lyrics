@@ -10,3 +10,6 @@ func IsWindow(h uintptr) bool { return false }
 
 // RaiseTopmost is Windows-only.
 func RaiseTopmost(hwnd uintptr) bool { return false }
+
+// CursorInside is Windows-only.
+func CursorInside(h uintptr) bool { return false }
